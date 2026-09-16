@@ -76,15 +76,24 @@ in them. The numbers under [Measured](#measured) come from a real 90 MB corpus.<
 Two lines, typed inside Claude Code:
 
 ```
-/plugin marketplace add epogonii/ccfind
-/plugin install ccfind@ccfind
+/plugin marketplace add anthropics/claude-plugins-community
+/plugin install ccfind@claude-community
 ```
 
 Or from a shell, before you start Claude Code:
 
 ```bash
-claude plugin marketplace add epogonii/ccfind
-claude plugin install ccfind@ccfind
+claude plugin marketplace add anthropics/claude-plugins-community
+claude plugin install ccfind@claude-community
+```
+
+The community catalog syncs on its own schedule, so if the install says the
+plugin is not in it yet, use this repository's own marketplace instead. It
+carries the same plugin and the same versions:
+
+```
+/plugin marketplace add epogonii/ccfind
+/plugin install ccfind@ccfind
 ```
 
 Either way gives you `/ccfind` inside Claude Code. What it does not give you is a
