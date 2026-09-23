@@ -3,6 +3,25 @@
 Versions up to 0.16.3 are dated 2026-08-25: the project went from first commit
 to the plugin directory in one sitting, and this log keeps the real steps.
 
+## 0.19.0
+
+- The answer looked different on every model, because every model wrote its own
+  table: Fable writes no text next to a tool call, and Opus 5.5 under a terse
+  output style dropped the table for one sentence and put the hits in the picker
+  options, even though `search` had told it to print the table. `search --json`
+  now returns the finished answer as `rendered` - the table, the counts line and
+  the top hit's full `/resume` line, aligned to at most 110 terminal cells - and
+  SKILL.md has the model paste it verbatim inside a code fence instead of
+  composing one. A model only has to copy text, and terse styles leave code
+  blocks alone, so the answer comes out the same on every model. `client.layout`
+  now decides only where the answer goes - message text, or, on models that
+  write no text next to a tool call, the picker's question as
+  `renderedCompact` (the same rows one per line, since that string may not keep
+  runs of spaces) - never what it says. A session with no title now shows the
+  turn it began from instead of the project name.
+  `--lang en|ru` picks the language of the block; without it the script guesses
+  from the query's alphabet.
+
 ## 0.18.2
 
 - Two sessions starting together is the ordinary case - SKILL.md has every
