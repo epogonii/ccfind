@@ -25,7 +25,7 @@ hit"), and the answer comes out in the wrong shape.
 
 ```bash
 node <skill-dir>/scripts/ccfind.mjs index
-node <skill-dir>/scripts/ccfind.mjs search "<query>" --limit 12 --json
+node <skill-dir>/scripts/ccfind.mjs search "<query>" --limit 12 --lang <en|ru> --json
 node <skill-dir>/scripts/ccfind.mjs show <session-id> --json      # one session's turns
 node <skill-dir>/scripts/ccfind.mjs open <session-id>             # new window on it
 ```
@@ -79,6 +79,7 @@ user the `resume` command from the hit and let them jump there.
 | `--exclude ID[,ID...]` | drop sessions from results |
 | `--self` | allow the current session to appear (it is excluded by default) |
 | `--all` | keep the weak matches the relevance gate hides |
+| `--lang en\|ru` | language of `rendered` (default: guessed from the query) |
 | `--json` | machine-readable output - use this |
 
 `show <id>` takes `--turns N` (default 40) and `--json`. It lists a session's user
@@ -118,13 +119,18 @@ the turn rather than the conversation.
   a 2-turn one is a question.
 - `open` is `/resume <id>` - typed in this window it switches to that session in
   place. `resume` is `claude --resume <id>`, which starts a separate run instead.
+- `rendered` (top level): the finished answer - table, counts line, and the
+  top hit's `/resume` line - already laid out and in the language of `lang`.
+  This is what the user sees. See "Answering". `renderedCompact` is the same
+  answer one line per hit, for the picker's question string.
 - `client` (top level, when the search can tell who is asking): `model`, plus a
   `layout` of `table` or `in-question` and a `note` saying what to do. **Follow
-  it** - it is measured from the session's own transcript, not guessed. `table`
-  is the normal answer described below. `in-question` means this model does not
-  write message text in a turn that also calls a tool, so a table above the
-  picker would never reach the user; put the hits in the picker's `question`
-  instead, as described under "Letting the user pick".
+  it** - it is measured from the session's own transcript, not guessed. It only
+  changes *where* `rendered` goes, never what it says: `table` means the message
+  text, `in-question` means this model does not write message text in a turn
+  that also calls a tool, so `rendered` rides in the picker's `question`
+  instead. See "Letting the user pick". A `layout` of `unknown`, or no `client`
+  at all, is handled as `table`.
 - `relevant`, `weak` and `total` (top level). BM25 scores every session holding
   a single query word, so `total` is wide and mostly noise. The relevance gate
   keeps the hits scoring within 25% of the top one - `relevant` - and hides the
@@ -134,125 +140,66 @@ the turn rather than the conversation.
 
 ## Answering
 
-Terse, and legible in a terminal. The question is *which session*.
+**The answer is `rendered`, pasted verbatim.** The script builds it so that the
+answer looks the same whichever model is asking - when each model wrote its own
+table, each wrote a different one, and some wrote none. So do not build a table,
+do not reword, trim, translate or reorder `rendered`, and do not summarise it in
+prose instead. Copy it byte for byte into a fenced block, as the first thing in
+the message:
 
-**The answer is the table.** Every reply to a search prints it, in full, as
-ordinary message text. A reply that gives only the recommendation, or only the
-`AskUserQuestion` picker, has not answered - the user asked which sessions
-matched and cannot see them. Terseness applies to the words around the table,
-never to the table itself.
+````
+```text
+<rendered>
+```
+````
 
-This table is data, not decoration. A house style that bans decorative tables,
-or demands maximum compression, does not reach it: the columns *are* the answer,
-and the same twelve hits written as prose are longer to read and impossible to
-scan. Compress the sentences around it instead - and in that style, write them in
-that style. The table stays.
+A house style that bans tables or demands compression does not reach it: it is
+a code block, and it is the answer, not decoration. No lead-in sentence in front
+of it.
 
-Placement: it comes **first**, before the picker is called - the user needs it
-to pick. See "Letting the user pick".
+Language: pass `--lang` for the language the user writes in - `ru` for Russian,
+`en` otherwise - not the language of the query words, which are often English
+identifiers inside a Russian question. Without `--lang` the script guesses from
+the query's alphabet. For a language it has no labels for, `rendered` comes out
+in English - paste it as it is anyway; an identical block beats a hand-made one.
 
-A markdown table, one row per hit. The headers are what makes it readable - a
-bare column of numbers leaves the user guessing what `169` meant.
+After the block, at most two short lines, in the user's language and in whatever
+output style the session runs:
 
-| # | Session | Date | Project | id | Requests | Matched |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | registry mirror | 08-06 | infra | `a1b2c3d4` | 169 | "containerd ignores the mirror" |
-| 2 | node bootstrap | 08-06 | infra | `b2c3d4e5` | 6 | "kubelet never registers, cert ..." |
-| 3 | secret sync | 08-05 | infra | `c3d4e5f6` | 30 | "'API_TOKEN', 'BROKER_URL' mis..." |
-
-`Requests` is the `turns` field: how many things the user asked for in that
-session. Translate the headers when answering in another language, and translate
-them - never transliterate. An English header respelled in the user's alphabet is
-not a word in their language and tells them nothing; the real word for it is.
-Every header names the thing a column counts, so it stays a noun: a past
-participle - `Asked` turned into Russian as "Спрошено" - reads as a verb about
-nobody and leaves the user guessing what the numbers are. The word for
-"requests" is what that column means.
-
-Rules:
-
-- open with the table itself. No lead-in sentence in front of it - not "I ran a
-  search and found" - but the table is the thing that must be there: dropping it
-  is not terseness, it is a missing answer.
-- **every hit the search returned**, not the best three. `--limit 12` asks for
-  twelve because the user wants the whole field; answering a twelve-hit search
-  with three rows hides nine sessions. Trim cells, never drop rows.
-- keep the table from wrapping: title to ~18 chars, the `Matched` cell to ~55,
-  cut with `...`. A wrapped table is worse than a trimmed one.
-- that fragment is verbatim from `snippet`. Never paraphrase a snippet into
-  something the transcript did not say.
-- id in backticks, 8 characters - but **only** in that column. Any line the user
-  has to type or copy carries the whole id.
-- after the table, the recommendation gets its own visual break. It is the one
-  line the user acts on, so it must not read as a footnote to the table:
-
-  ```
-  **Open this one: secret sync** - where the sync was actually fixed
-
-  /resume c3d4e5f6-7a8b-4c9d-8e0f-112233445566
-  ```
-
-  Bold label, one clause of why, then the session's `open` field on its own
-  line - copied **byte for byte** from the JSON. Never shorten it, never write
-  `/resume c3d4e5f6-...`: a truncated id is not something the user can type, so
-  an abbreviated line is a broken line. Terse output style does not license
-  trimming an identifier. `/resume <id>` is a built-in slash command: typed in this window it
-  switches to that session in place. That is what the user means by "open it",
-  so it is the line that must be easy to find. `claude --resume` (the `resume`
-  field) is the terminal variant - mention it only if they are in a terminal.
-- the withheld count goes on its own plain line when `relevant` exceeds the rows.
-- **the two counts are already computed - use them, do not restate them in
-  prose.** One line after the table: `4 relevant of 23 matched; 19 were weak`.
-  Never write your own verdict on the weak ones ("the rest are partial matches",
-  "only #1 covers every word") - the gate measured that, and a sentence guessing
-  at it from the table is a guess. If you narrow the rows further yourself - only
-  one project, only `coverage: 1` - say so with both numbers, because a bare
-  "4 sessions" hides the ones the user never learns about.
-- **Answer in the user's language, whatever it is.** This file is written in
-  English and its examples are English; that is the file's language, not a
-  default for the answer. Match the language of their own messages and answer
-  wholly in it - table headers, the recommendation, the picker options.
-- keep whatever output style the session is running. A terse style stays terse
-  here too - the table stays a table either way.
+- if the top hit is not the one to open, say which row is and why in one clause,
+  and give that row's `open` field on its own line - copied **byte for byte**
+  from the JSON, all 36 characters of the id. A truncated id is not something
+  the user can type.
 - if `coverage` is well below 1 on every hit, or `relevant` is 1 with a large
-  `weak`, one line saying the match is thin beats a confident guess.
+  `weak`, one line saying the match is thin.
+
+Nothing else: no verdict on the weak ones (the gate measured that), no restating
+the counts - `rendered` already carries them. `/resume <id>` is the built-in
+slash command that switches this window to that session; `claude --resume` (the
+`resume` field) is the terminal variant - mention it only if they are in a
+terminal.
 
 ## Letting the user pick
 
 The block is text - the user cannot select in it. So end a session search with an
 `AskUserQuestion` picker; that is the only arrow-key selection the chat has.
 
-**The picker is the optional half of the turn. The table is not.** If anything in
-force - a house style, a rule about not writing before tool calls, your own
-instinct to be brief - makes you unwilling to send message text ahead of the
-picker call, resolve it the other way: print the table, the counts and the
-recommendation as the final message and skip the picker entirely. The user can
-still act, because every row carries an id and the recommendation carries the
-whole `/resume` line. A picker with nothing above it is the one outcome that is
-always wrong, and it is worse than no picker at all.
+**The picker comes after the block, never instead of it.** Paste `rendered` as
+message text, *then* call `AskUserQuestion` in the same turn with a one-line
+question. Writing text before a tool call is a deliberate act here, not
+narration: the block is the answer. If anything in force makes you unwilling to
+send message text ahead of the picker call, resolve it the other way: send the
+block as the final message and skip the picker. A picker with nothing above it
+is the one outcome that is always wrong.
 
-The picker **comes after the table, never instead of it**. Write the table, the
-counts line and the recommendation as ordinary message text, *then* call
-`AskUserQuestion` in the same turn. Writing text before a tool call is a
-deliberate act here, not narration: this table is the answer, the picker is only
-the selection widget on top of it. Nothing in a general instruction about
-skipping preamble before tool calls covers it - the ban is on progress notes,
-and an answer is not a progress note. A turn whose only visible output is the
-`AskUserQuestion` call is wrong every time, no matter how good the reasoning
-was: three bare titles, no dates side by side, no snippets, no counts, and no
-answer to what the user asked. Reasoning is not output.
-
-Do not compensate by cramming the hits into the `question` string either. It
-renders, but it is one plain paragraph - no columns, no alignment - and it
-duplicates what the table above already says better. Question = one line: the
-ask.
-
-**Unless `client.layout` is `in-question`.** Then the table cannot reach the user
-at all and the picker is the only channel left, so the question carries the hits:
-one line each, `N. title - date, project, N turns: "snippet"`, the ask on the
-last line. Still four options per page, still the same paging. After the pick,
-answer in message text as usual - that turn has no tool call in it, so the text
-survives - and give the full `/resume` line there.
+**Unless `client.layout` is `in-question`.** Then message text next to a tool
+call never reaches the user, so the question string carries the answer instead:
+`renderedCompact` verbatim at the top of `question`, the one-line ask on the last
+line. It is `rendered` with one line per hit and no column alignment, because
+the question string is not guaranteed to keep runs of spaces - same rows, same
+counts, same `/resume` line. After the pick, answer in
+message text as usual - that turn has no tool call in it, so the text survives -
+and give the full `/resume` line there.
 
 `AskUserQuestion` takes **four options, hard cap** (harness limit, not ours), so
 page through the hits three at a time:
@@ -264,9 +211,8 @@ page through the hits three at a time:
   next three when they take it. Only on the last page does option 4 become a
   plain *show all N* dump.
 
-If the user cancels the picker, the table is already on screen - that is the
-point of printing it first. Close with the recommendation if the turn has no
-other final message.
+If the user cancels the picker, the block is already on screen - that is the
+point of printing it first - and it ends in a `/resume` line they can type.
 
 Whatever they pick, run `show <id> --json` and **answer their original question
 from it** - not a summary of the session for its own sake. Terse: what that

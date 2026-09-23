@@ -849,12 +849,12 @@ function clientAdvice() {
     layout: inQuestion ? 'in-question' : 'table',
     note: inQuestion
       ? 'This model does not write message text in a turn that also calls a tool, '
-        + 'so a table above the picker would be lost. Put the hits inside the '
-        + 'AskUserQuestion question string instead - one line per hit, "N. title - '
-        + 'date, project, turns: snippet" - and keep the recommendation and the '
-        + 'full /resume line in the message you send after the pick.'
-      : 'Print the table as message text first, then call AskUserQuestion with a '
-        + 'one-line question.',
+        + 'so a block above the picker would be lost. Put `renderedCompact` '
+        + 'verbatim at the top of the AskUserQuestion question string, the one-line '
+        + 'ask after it, and give the full /resume line again in the message after '
+        + 'the pick.'
+      : 'Paste `rendered` verbatim inside a ```text fence as the first thing in '
+        + 'the message, then call AskUserQuestion with a one-line question.',
   };
 }
 
@@ -901,6 +901,125 @@ function human(res) {
   const more = (res.relevant ?? res.total ?? res.hits.length) - res.hits.length;
   if (more > 0) console.log(`${more} more relevant - re-run with --limit ${res.relevant}`);
   if (res.weak > 0) console.log(`${res.weak} weak match${res.weak === 1 ? '' : 'es'} scored far below the top hit and were hidden - --all shows them`);
+}
+
+// The finished answer, built here rather than by the model. When the model wrote
+// the table itself, every model wrote a different one: one dropped it under a
+// terse house style, another wrote no text next to a tool call at all. Text the
+// model only has to paste comes out the same whichever model is asking, so the
+// skill pastes this verbatim inside a code fence - which terse styles also leave
+// alone.
+const LABELS = {
+  en: {
+    head: ['#', 'Session', 'Date', 'Project', 'id', 'Requests', 'Matched'],
+    none: (q) => `nothing matched: ${q}`,
+    counts: (rel, total, weak, shown) => `${rel} relevant of ${total} matched; ${weak} were weak`
+      + (shown !== rel ? `; showing ${shown}` : ''),
+    open: 'Open',
+  },
+  ru: {
+    head: ['#', 'Сессия', 'Дата', 'Проект', 'id', 'Запросы', 'Фрагмент'],
+    none: (q) => `ничего не найдено: ${q}`,
+    counts: (rel, total, weak, shown) => `релевантных: ${rel} из ${total}, слабых: ${weak}`
+      + (shown !== rel ? `, показано: ${shown}` : ''),
+    open: 'Открыть',
+  },
+};
+
+function detectLang(text) {
+  return /[Ѐ-ӿ]/.test(text) ? 'ru' : 'en';
+}
+
+// Terminal cells, not string length: CJK and emoji take two, combining marks none.
+function cells(s) {
+  let n = 0;
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if ((c >= 0x300 && c <= 0x36f) || c === 0x200d || (c >= 0xfe00 && c <= 0xfe0f)) continue;
+    n += (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3)
+      || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60)
+      || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd) ? 2 : 1;
+  }
+  return n;
+}
+
+function fit(s, width) {
+  if (cells(s) <= width) return s;
+  let out = '';
+  for (const ch of s) {
+    if (cells(out + ch) > width - 1) break;
+    out += ch;
+  }
+  return out + '…';
+}
+
+// Every cell is one line of plain text: control characters (ANSI escapes from
+// tool output) would break the alignment, and a run of three backticks would
+// close the code fence the skill pastes this into.
+const clean = (s) => String(s || '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\s+/g, ' ')
+  .replace(/[\x00-\x1f\x7f]/g, '')
+  .replace(/`{3,}/g, '``').trim();
+
+const pad = (s, width) => s + ' '.repeat(Math.max(0, width - cells(s)));
+
+// A fragment of the snippet that starts just before the first query word, so the
+// cut keeps the part that matched. Verbatim apart from collapsed whitespace.
+function fragment(text, terms, width) {
+  const raw = String(text || '');
+  const cut = raw.endsWith('...');
+  const flat = clean(raw.replace(/^\.\.\./, '').replace(/\.\.\.$/, ''));
+  const low = flat.toLowerCase();
+  let at = -1;
+  for (const t of terms) {
+    const i = low.indexOf(t);
+    if (i >= 0 && (at < 0 || i < at)) at = i;
+  }
+  // A few words of lead-in, starting on a word boundary.
+  let from = Math.max(0, at - 24);
+  if (from > 0) {
+    const sp = flat.indexOf(' ', from);
+    from = sp >= 0 && sp < at ? sp + 1 : at;
+  }
+  const body = (from > 0 ? '…' : '') + flat.slice(from);
+  return cells(body) <= width && cut ? fit(body + '…', width) : fit(body, width);
+}
+
+const projectOf = (h) => clean((h.cwd && path.basename(h.cwd)) || h.project);
+// No title yet: the turn the session began from says more than the project
+// name, which every session in the same directory shares.
+const nameOf = (h) => clean(h.title || h.opening || h.prompt) || projectOf(h);
+
+// `compact` is the same answer with no column alignment, for the picker's
+// question string, which is not guaranteed to keep runs of spaces.
+function render(res, q, lang, { compact = false } = {}) {
+  const L = LABELS[lang] || LABELS.en;
+  if (!res.hits.length) return L.none(q);
+  const year = String(new Date().getFullYear());
+  const rows = res.hits.map((h, i) => {
+    const when = !h.when ? '?' : h.when.startsWith(year) ? h.when.slice(5, 10) : h.when.slice(2, 10);
+    return [String(i + 1), fit(nameOf(h), 18), when, fit(projectOf(h), 14),
+            h.session.slice(0, 8), String(h.turns ?? '')];
+  });
+  const total = res.total ?? res.hits.length;
+  const rel = res.relevant ?? total;
+  const tail = ['', L.counts(rel, total, res.weak ?? 0, res.hits.length),
+                '', `${L.open}: ${nameOf(res.hits[0])}`, res.hits[0].open];
+  if (compact) {
+    const [, ...head] = L.head;
+    return res.hits.map((h, i) => {
+      const [n, ...cells_] = rows[i];
+      const parts = cells_.map((c, k) => (k === 4 ? `${head[k]}: ${c}` : c));
+      return `${n}. ${parts.join(' · ')} · "${fragment(h.snippet, res.terms, 60)}"`;
+    }).concat(tail).join('\n');
+  }
+  const widths = L.head.slice(0, 6).map((head, c) => Math.max(cells(head), ...rows.map((r) => cells(r[c]))));
+  const gap = '  ';
+  // Capped at 110 cells so the block does not wrap in an ordinary terminal.
+  const rest = Math.max(20, 110 - widths.reduce((a, b) => a + b, 0) - gap.length * 6);
+  const line = (r) => r.map((cell, c) => (c < 6 ? pad(cell, widths[c]) : cell)).join(gap).trimEnd();
+  const out = [line(L.head), line(widths.map((w) => '-'.repeat(w)).concat('-'.repeat(Math.min(rest, 20))))];
+  res.hits.forEach((h, i) => out.push(line([...rows[i], `"${fragment(h.snippet, res.terms, rest - 2)}"`])));
+  return out.concat(tail).join('\n');
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -1423,6 +1542,7 @@ import(pathToFileURL(target).href).catch((err) => {
     console.error('usage: ccfind.mjs search <query> [--limit N] [--group session|exchange]');
     console.error('                              [--project S] [--session ID] [--days N] [--field F]');
     console.error('                              [--exclude ID[,ID...]] [--self] [--all] [--json]');
+    console.error('                              [--lang en|ru]');
     process.exit(1);
   }
   // A garbled --days used to disable the filter silently (NaN is falsy) and a
@@ -1474,7 +1594,14 @@ import(pathToFileURL(target).href).catch((err) => {
     process.exit(1);
   }
   if (args.json) {
+    const asked = typeof args.lang === 'string' ? args.lang.toLowerCase() : null;
+    const lang = asked && Object.hasOwn(LABELS, asked) ? asked : detectLang(q);
+    if (args.lang !== undefined && lang !== asked) {
+      console.error(`ccfind: ignoring --lang${given(args.lang)} - it is ${Object.keys(LABELS).join(' or ')}`);
+    }
     const client = clientAdvice();
-    console.log(JSON.stringify(client ? { ...res, client } : res, null, 2));
+    const out = { ...res, lang, rendered: render(res, q, lang),
+                  renderedCompact: render(res, q, lang, { compact: true }) };
+    console.log(JSON.stringify(client ? { ...out, client } : out, null, 2));
   } else human(res);
 }

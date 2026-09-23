@@ -632,6 +632,44 @@ ok('and it says how to get an answer', /own tool call/.test(c.client.note), c.cl
 c = json(['search', 'flimberwock'], { CLAUDE_CODE_SESSION_ID: '../../../etc/passwd' }).j;
 eq('a path in the session id is refused', c.client.layout, 'unknown');
 
+// ------------------------------------------------------- the rendered answer
+
+// The answer is built by the script so it looks the same whichever model pastes
+// it: the layout advice above may move it, but never changes what it says.
+const opusR = json(['search', 'flimberwock'], asSession('44444444-dddd-4ddd-8ddd-dddddddddddd', 'claude-opus-5-5')).j;
+const fableR = json(['search', 'flimberwock'], asSession('55555555-eeee-4eee-8eee-eeeeeeeeeeee', 'claude-fable-5')).j;
+ok('every search carries a rendered answer', typeof opusR.rendered === 'string' && opusR.rendered.length > 0, opusR.rendered);
+eq('and it is the same whichever model asks', opusR.rendered, fableR.rendered);
+ok('it has a header row', /^#\s+Session\s+Date\s+Project\s+id\s+Requests\s+Matched$/m.test(opusR.rendered), opusR.rendered);
+ok('one row per hit', opusR.hits.every((h, i) => new RegExp(`^${i + 1}\\s.*${h.session.slice(0, 8)}`, 'm').test(opusR.rendered)), opusR.rendered);
+ok('it ends in the full /resume line of the top hit', opusR.rendered.endsWith(opusR.hits[0].open), opusR.rendered);
+ok('and carries the counts', /\d+ relevant of \d+ matched; \d+ were weak/.test(opusR.rendered), opusR.rendered);
+ok('no line is wider than 110 cells', opusR.rendered.split('\n').every((l) => [...l].length <= 110), opusR.rendered);
+let ru = json(['search', 'flimberwock', 'плагин']).j;
+eq('a Cyrillic query answers in Russian', ru.lang, 'ru');
+ok('with Russian headers', /^#\s+Сессия\s+Дата/m.test(ru.rendered), ru.rendered);
+ru = json(['search', 'flimberwock', '--lang', 'ru']).j;
+ok('--lang overrides the guess', ru.lang === 'ru' && /релевантных:/.test(ru.rendered), ru.rendered);
+r = run(['search', 'flimberwock', '--lang', 'toString', '--json']);
+ok('a --lang naming an Object method does not crash', r.status === 0 && JSON.parse(r.out).lang === 'en', r.err);
+eq('--lang is case-insensitive', json(['search', 'flimberwock', '--lang', 'RU']).j.lang, 'ru');
+r = run(['search', 'flimberwock', '--lang', 'xx', '--json']);
+ok('an unknown --lang is refused on stderr', /ignoring --lang xx/.test(r.err), r.err);
+eq('and falls back to English', JSON.parse(r.out).lang, 'en');
+ok('the compact form has the same rows', opusR.hits.every((h, i) => opusR.renderedCompact.includes(`${i + 1}. `) && opusR.renderedCompact.includes(h.session.slice(0, 8))), opusR.renderedCompact);
+ok('and ends in the same /resume line', opusR.renderedCompact.endsWith(opusR.hits[0].open), opusR.renderedCompact);
+ok('and no run of spaces it relies on', !/\S {2,}\S/.test(opusR.renderedCompact), opusR.renderedCompact);
+write('-home-dev-web', '66666666-ffff-4fff-8fff-ffffffffffff', session({
+  project: '-home-dev-web', id: '66666666-ffff-4fff-8fff-ffffffffffff', title: 'fence ```breaker', cwd: '/home/dev/web',
+  at: 3600000,
+  turns: [['why is glorbnacht red', 'glorbnacht prints \x1b[31mred\x1b[0m:\n```sh\nglorbnacht --color\n```']],
+}));
+run(['index']);
+const fence = json(['search', 'glorbnacht']).j;
+ok('a hit with a code fence in it cannot close the block', fence.hits.length === 1 && !/```/.test(fence.rendered), fence.rendered);
+ok('and ANSI escapes are stripped', fence.rendered && !/\x1b|\[31m/.test(fence.rendered), fence.rendered);
+eq('nothing found still renders', json(['search', 'zzzqqqnomatchword']).j.rendered, 'nothing matched: zzzqqqnomatchword');
+
 // ------------------------------------------------------------------ report
 
 fs.rmSync(ROOT, { recursive: true, force: true });
