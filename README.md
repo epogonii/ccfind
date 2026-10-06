@@ -73,28 +73,26 @@ in them. The numbers under [Measured](#measured) come from a real 90 MB corpus.<
 
 ## Install
 
-Two lines, typed inside Claude Code:
+ccfind is listed in Anthropic's plugin directory. In Claude Code v2.1.287 or
+later, run `/plugin directory`, find ccfind and install it.
 
-```
-/plugin marketplace add anthropics/claude-plugins-community
-/plugin install ccfind@claude-community
-```
-
-Or from a shell, before you start Claude Code:
-
-```bash
-claude plugin marketplace add anthropics/claude-plugins-community
-claude plugin install ccfind@claude-community
-```
-
-The community catalog syncs on its own schedule, so if the install says the
-plugin is not in it yet, use this repository's own marketplace instead. It
-carries the same plugin and the same versions:
+The directory serves a reviewed version pinned to one commit, so it can trail
+this repository. To follow every release as it ships, install from this
+repository's own marketplace instead, typed inside Claude Code:
 
 ```
 /plugin marketplace add epogonii/ccfind
 /plugin install ccfind@ccfind
 ```
+
+Or from a shell, before you start Claude Code:
+
+```bash
+claude plugin marketplace add epogonii/ccfind
+claude plugin install ccfind@ccfind
+```
+
+Install it one way, not both.
 
 Either way gives you `/ccfind` inside Claude Code. What it does not give you is a
 `ccfind` command in your own terminal - the plugin installs a skill, not a binary,
