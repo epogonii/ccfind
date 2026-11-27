@@ -1150,6 +1150,21 @@ function snippet(text, terms, weights = terms.map(() => 1), width = 260) {
     }
     if (s > bestScore) { bestScore = s; best = i; }
   }
+  // The first best window has its matches against the right edge. Centre the
+  // stretch they cover instead, keeping all of it inside, and the snippet shows
+  // what follows a match as well as what leads up to it.
+  if (bestScore > 0) {
+    const seen = new Set();
+    let lo = Infinity, hi = -1;
+    for (const [a, b, k] of at) {
+      if (a < best || b > best + width || seen.has(k)) continue;
+      seen.add(k);
+      lo = Math.min(lo, a);
+      hi = Math.max(hi, b);
+    }
+    best = Math.min(Math.max(Math.round((lo + hi) / 2 - width / 2), hi - width), lo);
+    best = Math.max(0, Math.min(best, text.length - width));
+  }
   let from = best, to = Math.min(text.length, best + width);
   const before = from > 0 ? text.lastIndexOf(' ', from) : -1;
   if (from > 0) from = before >= 0 && from - before <= 20 ? before + 1 : from;

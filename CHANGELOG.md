@@ -15,9 +15,10 @@ to the plugin directory in one sitting, and this log keeps the real steps.
 - The snippet was placed by how many query words a window held, so the most
   common ones decided: "в" and "не" pulled it away from "grafana". It is now
   placed by the same weight a word has in the score, and a word counts only
-  where the window holds it whole. The window printed is the window scored,
-  widened to whole words, where before the printed one was shifted 20
-  characters left and could cut the match off at the right edge. The table's
+  where the window holds it whole. The printed window is centred on the
+  matches it counted and widened to whole words, where before it sat 20
+  characters left of the scored one and could cut the match off at the right
+  edge; the median text after a match went from 98 to 152 characters. The table's
   fragment starts at the rarest word the snippet holds, and `terms` in the JSON
   lists the words rarest first.
 

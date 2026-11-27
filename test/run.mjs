@@ -799,6 +799,15 @@ const snip = r.j.hits.find((h) => h.session === SNIP);
 ok('the snippet goes to the rare word', /квазимодульный/.test(snip?.snippet), snip?.snippet);
 ok('and shows it whole', /квазимодульный(\.\.\.)?$/.test(snip?.snippet || ''), snip?.snippet);
 ok('the fragment in the table starts at it', /"[^"\n]{0,30}квазимодульный/.test(r.j.rendered), r.j.rendered);
+// In the middle of a long chunk the match sits mid-snippet, with text after it
+// and not only before.
+const MID_ID = 'a4444444-4444-4444-8444-444444444444';
+write('-home-dev-ops', MID_ID, opsSession(MID_ID, 'ops middle', [[`${common.slice(0, 300)} гиперзвуковой ${common.slice(0, 300)}`, 'ок']]));
+run(['index']);
+const mid = json(['search', 'гиперзвуковой']).j.hits[0];
+const after = (mid?.snippet || '').split('гиперзвуковой')[1] || '';
+ok('a match in the middle keeps text after it', mid && /гиперзвуковой/.test(mid.snippet) && after.length >= 80,
+  `${after.length} after: ${mid?.snippet}`);
 sameAsFull('odd words and snippets');
 
 fs.rmSync(OPS, { recursive: true, force: true });
