@@ -3,7 +3,7 @@
 Versions up to 0.16.3 are dated 2026-08-25: the project went from first commit
 to the plugin directory in one sitting, and this log keeps the real steps.
 
-## Unreleased
+## 0.20.0
 
 - `search constructor` died with "Cannot read properties of undefined" on a
   history that never used the word: a query term was looked up on a plain
