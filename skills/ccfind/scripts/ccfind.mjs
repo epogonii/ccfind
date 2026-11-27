@@ -972,9 +972,10 @@ function search(query, opts = {}) {
   const group = opts.group === 'exchange' ? 'exchange' : 'session';
   const { scores, hitFull, full, idfOf, stems } = scoreDocs(idx, query);
   // What the snippet and the table look for in a chunk: the words as typed, and
-  // the stems that let other forms of them match.
+  // the stems that let other forms of them match. `words` stays the words as
+  // typed, for anything that counts them or says them back to the user.
   const look = [...new Set([...full, ...stems])];
-  const empty = { terms: look, group, hits: [], relevant: 0, weak: 0, total: 0,
+  const empty = { terms: look, words: full, group, hits: [], relevant: 0, weak: 0, total: 0,
                   docsScored: 0, exchangesScored: 0, sessionsScored: 0 };
   if (!scores.size) return empty;
 
@@ -1099,18 +1100,23 @@ function search(query, opts = {}) {
   // `total` stays what it always was - everything that matched after the
   // filters - so a caller can still say how wide the field was. `relevant` is
   // what survived the gate, `weak` what it cut.
-  return { terms: look, group, hits, relevant, weak: groups.length - relevant,
+  return { terms: look, words: full, group, hits, relevant, weak: groups.length - relevant,
            total: groups.length, docsScored: scores.size,
            exchangesScored: byX.size, sessionsScored: new Set(xRanked.map((g) => idx.exchanges[g.xi].si)).size };
 }
 
+// ё is read as е on both sides: a stem never holds ё, and a word typed with it
+// still has to find itself in the text.
+const foldYo = (s) => s.replace(/ё/g, 'е');
+
 function snippet(text, terms, width = 260) {
-  const low = text.toLowerCase().replace(/ё/g, 'е');
+  const low = foldYo(text.toLowerCase());
+  const look = terms.map(foldYo);
   let best = 0, bestScore = -1;
   for (let i = 0; i < Math.max(1, low.length - width / 2); i += 40) {
     const win = low.slice(i, i + width);
     let s = 0;
-    for (const t of terms) if (win.includes(t)) s++;
+    for (const t of look) if (win.includes(t)) s++;
     if (s > bestScore) { bestScore = s; best = i; }
   }
   const from = Math.max(0, best - 20);
@@ -1265,8 +1271,10 @@ function clientAdvice() {
 }
 
 function human(res) {
+  // The words as typed: `terms` also carries the stems the search added.
+  const typed = res.words ?? res.terms;
   if (!res.hits.length) {
-    console.log(`nothing matched: ${res.terms.join(' ')}`);
+    console.log(`nothing matched: ${typed.join(' ')}`);
     return;
   }
   const width = Math.min(Math.max(process.stdout.columns || 88, 60), 100);
@@ -1288,7 +1296,7 @@ function human(res) {
     const meta = [when, shortPath(h.cwd) || h.project];
     if (h.branch) meta.push(h.branch);
     if (h.sidechain) meta.push('subagent');
-    const words = res.terms.length;
+    const words = typed.length;
     const found = Math.round(h.coverage * words);
     const cov = found >= words
       ? `all ${words} word${words === 1 ? '' : 's'} present`
@@ -1374,10 +1382,10 @@ function fragment(text, terms, width) {
   const raw = String(text || '');
   const cut = raw.endsWith('...');
   const flat = clean(raw.replace(/^\.\.\./, '').replace(/\.\.\.$/, ''));
-  const low = flat.toLowerCase().replace(/ё/g, 'е');
+  const low = foldYo(flat.toLowerCase());
   let at = -1;
   for (const t of terms) {
-    const i = low.indexOf(t);
+    const i = low.indexOf(foldYo(t));
     if (i >= 0 && (at < 0 || i < at)) at = i;
   }
   // A few words of lead-in, starting on a word boundary.
@@ -1745,7 +1753,7 @@ import(pathToFileURL(target).href).catch((err) => {
   try {
     res = search(q, { limit, group: 'session', all });
   } catch (e) { console.error(`ccfind: ${e.message}`); process.exit(1); }
-  if (!res.hits.length) { console.error(`nothing matched: ${res.terms.join(' ')}`); process.exit(1); }
+  if (!res.hits.length) { console.error(`nothing matched: ${res.words.join(' ')}`); process.exit(1); }
 
   const dry = !!process.env.CCFIND_PICK_DRYRUN;
   const open = (h) => {

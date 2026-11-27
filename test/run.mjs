@@ -753,6 +753,22 @@ ok('the snippet lands on the form the session used', stemmed.hits.every((h) => /
   stemmed.hits.map((h) => h.snippet).join(' | '));
 eq('a Latin query gets no stems', JSON.stringify(json(['search', 'zorblatt rollouts']).j.terms), '["zorblatt","rollouts"]');
 eq('and a Cyrillic one gets its stem', JSON.stringify(json(['search', 'алертами']).j.terms), '["алертами","алерт"]');
+eq('while words stays what was typed', JSON.stringify(json(['search', 'алертами']).j.words), '["алертами"]');
+// The stems are for matching. Counted or echoed back, they would be words the
+// user never typed: "all 4 words present" for a two-word question.
+r = run(['search', 'алертами квакозябры']);
+ok('plain output counts the words typed, not their stems', /all 2 words present/.test(r.out), r.out);
+eq('and says back only those when nothing matched', run(['search', 'зыбзыбами']).out.trim(), 'nothing matched: зыбзыбами');
+// The text is read with ё as е. A word that holds ё but is not plain Cyrillic
+// gets no stem, so it has to be read the same way to find itself. The lead-in
+// puts the word past the first window a snippet can show, at a place where the
+// window that finds it shows it whole.
+const lead = Array.from({ length: 78 }, (_, i) => `пустошь${i}`).join(' ');
+fs.appendFileSync(file(G(8)), line(turn(G(8), 'y1', `${lead} ёжик-туманник потерялся`)));
+r = run(['index']);
+const yo = json(['search', 'ёжик-туманник']).j;
+ok('a word with ё that has no stem still centres the snippet', /ёжик-туманник/.test(yo.hits[0]?.snippet), yo.hits[0]?.snippet);
+ok('and the fragment in the table', /"[^"\n]*ёжик-туманник/.test(yo.rendered), yo.rendered);
 sameAsFull('Russian word forms');
 
 fs.rmSync(OPS, { recursive: true, force: true });

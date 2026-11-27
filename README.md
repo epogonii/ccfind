@@ -367,9 +367,9 @@ macOS.
 ## Storage
 
 ```
-~/.claude/ccfind/index.json.gz   postings, lengths, offsets, session metadata
+~/.claude/ccfind/index.json.gz   postings, lengths, offsets, session metadata,
+                                 and how far each transcript has been read
 ~/.claude/ccfind/docs.jsonl      indexed chunks, for snippets
-~/.claude/ccfind/state.json      per-transcript size and mtime
 ```
 
 Delete the directory to reset. Nothing else is written, anywhere.
