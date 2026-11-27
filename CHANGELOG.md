@@ -33,12 +33,16 @@ to the plugin directory in one sitting, and this log keeps the real steps.
   keeps words as written, and at query time a Cyrillic word adds one term made
   of every indexed form sharing its Snowball stem, at 0.35 of the weight of an
   exact hit, so the exact form still ranks first. A stem hit can add to a
-  session's coverage but never lowers it. On 20 Russian questions paraphrasing
-  topics of known sessions, the right session's mean reciprocal rank went from
-  0.841 to 0.898 and none ranked lower; on 27 queries taken from those
-  sessions' summaries nothing moved, and queries without Cyrillic rank exactly
-  as before. Stemming the index itself was tried first and dropped: it pulled
-  long sessions full of generic words to the top and took MRR to 0.772.
+  session's coverage but never lowers it. Measured as the mean reciprocal rank
+  of the session a question is about: on 20 Russian paraphrases the design was
+  tuned on, 0.841 to 0.898 with none ranked lower; on 20 Cyrillic-only
+  paraphrases written before any run, 0.675 to 0.845, seven ranking higher and
+  one lower (5th to 8th). On 27 queries taken from session summaries nothing
+  moved, and queries without Cyrillic rank exactly as before. The cost is a
+  longer table: about 10% more hits clear the relevance bar on Russian queries,
+  some of them sessions that only used another form of the words and some
+  noise. Stemming the index itself was tried first and dropped: it pulled long
+  sessions full of generic words to the top and took MRR to 0.772.
 
 - Words in more than 40% of chunks are skipped when ranking rather than dropped
   from the index, since an update cannot bring back a list a build threw away.

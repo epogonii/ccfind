@@ -110,8 +110,9 @@ the turn rather than the conversation.
   to `project` when it is null.
 - `prompt` is the user turn the match hangs off - quote it, it is what the user
   will recognise.
-- `coverage` is the fraction of the query's words present. `1` means every word
-  was found somewhere in that session; a low value means a partial match.
+- `coverage` is the fraction of the query's words present, a Russian word
+  counting when any form of it is. `1` means every word was found somewhere in
+  that session; a low value means a partial match.
 - `field` says where the match landed. `prompt` or `answer` means it was
   discussed; `tool` or `output` means it appeared in a command or its output.
 - `opening` is the turn the session *started* from - the cheapest one-line
