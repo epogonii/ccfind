@@ -785,7 +785,9 @@ async function update(files, old, tmp, t0, quiet) {
   // time (see scoreDocs): the cut depends on N, and a list thrown away here
   // could not come back when an update moves it.
   const maxDf = Math.max(4, Math.floor(N * MAX_DF_RATIO));
-  const post = {};
+  // No prototype: on a plain object, assigning "__proto__" replaces the
+  // prototype instead of storing the term.
+  const post = Object.create(null);
   let common = 0;
   // The Cyrillic part of the vocabulary, for stem matching at query time:
   // listing every key of a 200k-term index costs a search 75 ms, this list a
@@ -870,12 +872,15 @@ function scoreDocs(idx, query) {
   const scores = new Map();
   const hitFull = new Map(); // doc -> Set(full term) : coverage counts only what was typed
   const idfOf = new Map();
+  const idfAll = new Map(); // every query term that scored, sub-tokens too
   for (const [t, qw] of weights) {
-    const arr = idx.postings[t];
+    // Own keys only: a plain object answers "constructor" with Object's own.
+    const arr = Object.hasOwn(idx.postings, t) ? idx.postings[t] : null;
     if (!arr) continue;
     const df = arr.length / 2;
     if (df > maxDf) continue;
     const idf = Math.log(1 + (idx.N - df + 0.5) / (df + 0.5));
+    idfAll.set(t, idf);
     const isFull = qw === 1.0;
     if (isFull) idfOf.set(t, idf);
     for (let i = 0; i < arr.length; i += 2) {
@@ -904,11 +909,13 @@ function scoreDocs(idx, query) {
     byStem.get(s).push(w);
   }
   const tfsOf = stemPostings(idx, [...byStem.keys()]);
+  const stemIdf = new Map();
   for (const [s, words] of byStem) {
     const tfs = tfsOf.get(s);
     const df = tfs.size;
     if (!df || df > maxDf) continue;
     const idf = Math.log(1 + (idx.N - df + 0.5) / (df + 0.5));
+    stemIdf.set(s, idf);
     for (const [id, tf] of tfs) {
       const norm = (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * (idx.dl[id] / idx.avgdl)));
       scores.set(id, (scores.get(id) || 0) + STEM_QUERY_WEIGHT * idf * norm);
@@ -917,7 +924,7 @@ function scoreDocs(idx, query) {
       for (const w of words) h.add(w);
     }
   }
-  return { scores, hitFull, full, weights, idfOf, stems: [...byStem.keys()] };
+  return { scores, hitFull, full, weights, idfOf, idfAll, stemIdf, stems: [...byStem.keys()] };
 }
 
 // For each stem, chunk id -> summed tf over every indexed form with that stem.
@@ -970,11 +977,20 @@ function search(query, opts = {}) {
   if (!idx) throw new Error('no index yet; run: ccfind.mjs index');
   const limit = opts.limit ?? 10;
   const group = opts.group === 'exchange' ? 'exchange' : 'session';
-  const { scores, hitFull, full, idfOf, stems } = scoreDocs(idx, query);
+  const { scores, hitFull, full, weights, idfOf, idfAll, stemIdf, stems } = scoreDocs(idx, query);
+  // What a match weighs, as in the score: query weight times idf. The snippet
+  // is placed by it and the table's fragment starts at the rarest word.
+  const weightOf = new Map();
+  for (const [t, qw] of weights) if (idfAll.has(t)) weightOf.set(t, qw * idfAll.get(t));
+  for (const [s, idf] of stemIdf) weightOf.set(s, Math.max(weightOf.get(s) || 0, STEM_QUERY_WEIGHT * idf));
+  const snipTerms = [...weightOf.keys()];
+  const snipWeights = snipTerms.map((t) => weightOf.get(t));
   // What the snippet and the table look for in a chunk: the words as typed, and
-  // the stems that let other forms of them match. `words` stays the words as
-  // typed, for anything that counts them or says them back to the user.
-  const look = [...new Set([...full, ...stems])];
+  // the stems that let other forms of them match, rarest first. `words` stays
+  // the words as typed, for anything that counts them or says them back to the
+  // user.
+  const look = [...new Set([...full, ...stems])]
+    .sort((a, b) => (weightOf.get(b) || 0) - (weightOf.get(a) || 0));
   const empty = { terms: look, words: full, group, hits: [], relevant: 0, weak: 0, total: 0,
                   docsScored: 0, exchangesScored: 0, sessionsScored: 0 };
   if (!scores.size) return empty;
@@ -1086,7 +1102,7 @@ function search(query, opts = {}) {
       prompt: x.t,
       field: FIELDS[idx.dfld[g.best.id]],
       sidechain: !!doc.sc,
-      snippet: snippet(doc.t, look),
+      snippet: snippet(doc.t, snipTerms, snipWeights),
       opening: open && open.t !== x.t ? open.t : null,
       turns: s.n || null,
       // Two different things, and the difference is the whole point: `/resume`
@@ -1109,20 +1125,39 @@ function search(query, opts = {}) {
 // still has to find itself in the text.
 const foldYo = (s) => s.replace(/ё/g, 'е');
 
-function snippet(text, terms, width = 260) {
+// The stretch of a chunk to show: the `width` characters holding the most of
+// the query by weight, so it lands on "grafana" rather than wherever "в" and
+// "не" are thickest. A term counts only where the window holds it whole, and
+// the window printed is the window scored, widened to whole words at both ends,
+// so a match is never cut off at the edge.
+function snippet(text, terms, weights = terms.map(() => 1), width = 260) {
+  if (text.length <= width) return text;
   const low = foldYo(text.toLowerCase());
-  const look = terms.map(foldYo);
-  let best = 0, bestScore = -1;
-  for (let i = 0; i < Math.max(1, low.length - width / 2); i += 40) {
-    const win = low.slice(i, i + width);
+  const at = [];   // [start, end, weight] of every occurrence of every term
+  terms.forEach((t, k) => {
+    const f = foldYo(t);
+    if (!f || !(weights[k] > 0)) return;
+    for (let i = low.indexOf(f); i !== -1; i = low.indexOf(f, i + 1)) at.push([i, i + f.length, k]);
+  });
+  let best = 0, bestScore = 0;
+  for (let i = 0; i < Math.max(1, low.length - width / 2); i += 20) {
+    const seen = new Set();
     let s = 0;
-    for (const t of look) if (win.includes(t)) s++;
+    for (const [a, b, k] of at) {
+      if (a < i || b > i + width || seen.has(k)) continue;
+      seen.add(k);
+      s += weights[k];
+    }
     if (s > bestScore) { bestScore = s; best = i; }
   }
-  const from = Math.max(0, best - 20);
-  let out = text.slice(from, from + width);
+  let from = best, to = Math.min(text.length, best + width);
+  const before = from > 0 ? text.lastIndexOf(' ', from) : -1;
+  if (from > 0) from = before >= 0 && from - before <= 20 ? before + 1 : from;
+  const after = to < text.length ? text.indexOf(' ', to) : -1;
+  if (to < text.length) to = after >= 0 && after - to <= 20 ? after : to;
+  let out = text.slice(from, to);
   if (from > 0) out = '...' + out;
-  if (from + width < text.length) out += '...';
+  if (to < text.length) out += '...';
   return out;
 }
 
@@ -1383,10 +1418,11 @@ function fragment(text, terms, width) {
   const cut = raw.endsWith('...');
   const flat = clean(raw.replace(/^\.\.\./, '').replace(/\.\.\.$/, ''));
   const low = foldYo(flat.toLowerCase());
+  // Start at the rarest term the snippet holds - `terms` come rarest first.
   let at = -1;
   for (const t of terms) {
     const i = low.indexOf(foldYo(t));
-    if (i >= 0 && (at < 0 || i < at)) at = i;
+    if (i >= 0) { at = i; break; }
   }
   // A few words of lead-in, starting on a word boundary.
   let from = Math.max(0, at - 24);

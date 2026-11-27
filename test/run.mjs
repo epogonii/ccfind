@@ -752,7 +752,8 @@ const stemmed = json(['search', 'алертами']).j;
 ok('the snippet lands on the form the session used', stemmed.hits.every((h) => /алерт/i.test(h.snippet)),
   stemmed.hits.map((h) => h.snippet).join(' | '));
 eq('a Latin query gets no stems', JSON.stringify(json(['search', 'zorblatt rollouts']).j.terms), '["zorblatt","rollouts"]');
-eq('and a Cyrillic one gets its stem', JSON.stringify(json(['search', 'алертами']).j.terms), '["алертами","алерт"]');
+// Terms come rarest first; a form the corpus never spells weighs nothing.
+eq('and a Cyrillic one gets its stem', JSON.stringify(json(['search', 'алертами']).j.terms), '["алерт","алертами"]');
 eq('while words stays what was typed', JSON.stringify(json(['search', 'алертами']).j.words), '["алертами"]');
 // The stems are for matching. Counted or echoed back, they would be words the
 // user never typed: "all 4 words present" for a two-word question.
@@ -770,6 +771,35 @@ const yo = json(['search', 'ёжик-туманник']).j;
 ok('a word with ё that has no stem still centres the snippet', /ёжик-туманник/.test(yo.hits[0]?.snippet), yo.hits[0]?.snippet);
 ok('and the fragment in the table', /"[^"\n]*ёжик-туманник/.test(yo.rendered), yo.rendered);
 sameAsFull('Russian word forms');
+
+// ------------------------------------------------------- odd words, snippets
+
+// A query term is looked up among the index's own keys: on a plain object
+// "constructor" answers with Object's, and a "__proto__" assigned to one
+// replaces the prototype instead of storing the term.
+const ODD_ID = 'a1111111-1111-4111-8111-111111111111';
+const DECOY = 'a2222222-2222-4222-8222-222222222222';
+const SNIP = 'a3333333-3333-4333-8333-333333333333';
+write('-home-dev-ops', ODD_ID, opsSession(ODD_ID, 'ops odd words', [['why does __proto__ leak here', 'the prototype chain']]));
+write('-home-dev-ops', DECOY, opsSession(DECOY, 'ops decoy', [['the proto file moved', 'regenerate it']]));
+// Common words all the way, the rare one at the very end: the snippet has to go
+// there and show it whole, and the table's fragment has to start at it.
+const common = Array.from({ length: 40 }, () => 'zorblatt handler').join(' ');
+write('-home-dev-ops', SNIP, opsSession(SNIP, 'ops snippet', [[`${common} квазимодульный`, 'ок']]));
+r = run(['index']);
+r = json(['search', 'constructor']);
+eq('a query for a name Object.prototype has does not crash', r.status, 0);
+eq('and finds nothing in a corpus without it', r.j && r.j.hits.length, 0);
+r = json(['search', '__proto__', '--all']);
+eq('__proto__ is indexed as a term and ranks first', ids(r)[0], ODD_ID);
+ok('well ahead of a session with only the sub-token', r.j.hits.length === 1 || r.j.hits[0].score > 2 * r.j.hits[1].score,
+  JSON.stringify(r.j.hits.map((h) => [h.session, h.score])));
+r = json(['search', 'zorblatt квазимодульный', '--project', 'ops']);
+const snip = r.j.hits.find((h) => h.session === SNIP);
+ok('the snippet goes to the rare word', /квазимодульный/.test(snip?.snippet), snip?.snippet);
+ok('and shows it whole', /квазимодульный(\.\.\.)?$/.test(snip?.snippet || ''), snip?.snippet);
+ok('the fragment in the table starts at it', /"[^"\n]{0,30}квазимодульный/.test(r.j.rendered), r.j.rendered);
+sameAsFull('odd words and snippets');
 
 fs.rmSync(OPS, { recursive: true, force: true });
 r = run(['index']);

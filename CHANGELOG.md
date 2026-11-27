@@ -5,6 +5,22 @@ to the plugin directory in one sitting, and this log keeps the real steps.
 
 ## Unreleased
 
+- `search constructor` died with "Cannot read properties of undefined" on a
+  history that never used the word: a query term was looked up on a plain
+  object, which answers with Object's own `constructor`. `__proto__` was lost
+  at build time the same way, assigned as the prototype instead of stored as a
+  term. Both were there in 0.19.0. Terms are now looked up among own keys and
+  stored in an object without a prototype.
+
+- The snippet was placed by how many query words a window held, so the most
+  common ones decided: "в" and "не" pulled it away from "grafana". It is now
+  placed by the same weight a word has in the score, and a word counts only
+  where the window holds it whole. The window printed is the window scored,
+  widened to whole words, where before the printed one was shifted 20
+  characters left and could cut the match off at the right edge. The table's
+  fragment starts at the rarest word the snippet holds, and `terms` in the JSON
+  lists the words rarest first.
+
 - `index` no longer rebuilds everything when one transcript changes. Inside a
   live session that was every search: the current transcript always grows, so
   the whole history was read again each time, 11.3 s on a 1.5 GB history.

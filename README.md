@@ -382,6 +382,8 @@ Delete the directory to reset. Nothing else is written, anywhere.
   to is not, until `index --full`.
 - Russian words match their other inflected forms through a Snowball stem, with
   an exact form ranked first; words in other languages match only as written.
+- The per-subagent transcripts under `<session>/subagents/` are not indexed. What a
+  subagent returns is in the main transcript as tool output, which is.
 - BM25 is lexical. A query sharing no words with the conversation will not match
   it - there are no embeddings and no API calls.
 - Terms appearing in more than 40% of chunks are ignored when ranking.

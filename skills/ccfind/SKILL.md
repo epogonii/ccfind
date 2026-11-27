@@ -110,9 +110,11 @@ the turn rather than the conversation.
   to `project` when it is null.
 - `prompt` is the user turn the match hangs off - quote it, it is what the user
   will recognise.
-- `coverage` is the fraction of the query's words present, a Russian word
-  counting when any form of it is. `1` means every word was found somewhere in
-  that session; a low value means a partial match.
+- `coverage` is the share of the query's words present, weighted toward the
+  rarer ones; a Russian word counts when any form of it is. A word that, as
+  typed, appears nowhere in the history (or in over 40% of it) is left out
+  rather than counted missing, so `1` means every word the history knows was
+  found in that session; a low value means a partial match.
 - `field` says where the match landed. `prompt` or `answer` means it was
   discussed; `tool` or `output` means it appeared in a command or its output.
 - `opening` is the turn the session *started* from - the cheapest one-line
@@ -253,6 +255,9 @@ or when the query looks like it needs a couple of tries.
   only said `алерты` - while an exact form still ranks first. Other words match
   as written, so there is no need to retry a query in another word form.
 - `sidechain: true` marks a subagent transcript rather than the main thread.
+  The per-subagent files Claude Code keeps beside a session
+  (`<session>/subagents/*.jsonl`) are not indexed: what a subagent hands back is
+  in the main transcript as the tool's output, and that is.
 - Injected context (system reminders, hook output, slash-command wrappers) is
   stripped before indexing, so hits are on real conversation.
 - Images, encrypted advisor payloads, and thinking signatures are not indexed.
