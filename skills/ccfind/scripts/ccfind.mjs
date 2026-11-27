@@ -35,13 +35,14 @@ const LOCK = path.join(STORE, 'index.lock');
 // scrollback from a grep that happened to print the word.
 const FIELD_WEIGHT = { title: 3.5, prompt: 3.0, answer: 1.5, thinking: 0.7, tool: 1.0, output: 0.5, summary: 0.4 };
 const FIELDS = ['title', 'prompt', 'answer', 'thinking', 'tool', 'output', 'summary'];
-const IDXV = 5;
+const IDXV = 6;
 const CHUNK = 1000;           // chars per indexed chunk
 const MAX_TOOL_INPUT = 2000;  // truncate tool args
 const MAX_TOOL_OUTPUT = 16000;// truncate tool results
 const K1 = 1.2, B = 0.75;
 const MAX_DF_RATIO = 0.4;     // ignore terms present in >40% of chunks
 const SUBTOKEN_QUERY_WEIGHT = 0.35; // "kube-vip" must beat every stray "kube"
+const STEM_QUERY_WEIGHT = 0.35;     // "алертах" finds "алерты", below an exact hit
 
 // Claude Code marks its own process environment per session, and every one of
 // those marks is wrong for a window we are about to open on a *different*
@@ -66,6 +67,111 @@ const cleanEnv = () => {
 
 const SPLIT = /[^\p{L}\p{N}_.-]+/u;
 const CAMEL = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/;
+
+// Russian inflects a noun into a dozen forms and BM25 compares strings, so a
+// question about "алертах" missed every session that said "алерты". The index
+// keeps words as written; a Cyrillic word in a query also matches, at a lower
+// weight, every indexed form sharing its Snowball stem (see stemPostings).
+// Latin words, identifiers and mixed tokens are matched exactly as typed.
+// https://snowballstem.org/algorithms/russian/stemmer.html
+const RU_WORD = /^[а-яё]+$/;
+const RU_VOWEL = new Set('аеиоуыэюя');
+const byLength = (...lists) => lists.flat().sort((a, b) => b.length - a.length);
+const RU_GERUND1 = new Set(['в', 'вши', 'вшись']);
+const RU_PARTICIPLE1 = new Set(['ем', 'нн', 'вш', 'ющ', 'щ']);
+const RU_VERB1 = new Set(['ла', 'на', 'ете', 'йте', 'ли', 'й', 'л', 'ем', 'н', 'ло', 'но', 'ет', 'ют',
+  'ны', 'ть', 'ешь', 'нно']);
+const RU = {
+  gerund: byLength([...RU_GERUND1], ['ив', 'ивши', 'ившись', 'ыв', 'ывши', 'ывшись']),
+  reflexive: byLength(['ся', 'сь']),
+  adjective: byLength(['ее', 'ие', 'ые', 'ое', 'ими', 'ыми', 'ей', 'ий', 'ый', 'ой', 'ем', 'им', 'ым',
+    'ом', 'его', 'ого', 'ему', 'ому', 'их', 'ых', 'ую', 'юю', 'ая', 'яя', 'ою', 'ею']),
+  participle: byLength([...RU_PARTICIPLE1], ['ивш', 'ывш', 'ующ']),
+  verb: byLength([...RU_VERB1], ['ила', 'ыла', 'ена', 'ейте', 'уйте', 'ите', 'или', 'ыли', 'ей', 'уй',
+    'ил', 'ыл', 'им', 'ым', 'ен', 'ило', 'ыло', 'ено', 'ят', 'ует', 'уют', 'ит', 'ыт', 'ены', 'ить',
+    'ыть', 'ишь', 'ую', 'ю']),
+  noun: byLength(['а', 'ев', 'ов', 'ие', 'ье', 'е', 'иями', 'ями', 'ами', 'еи', 'ии', 'и', 'ией', 'ей',
+    'ой', 'ий', 'й', 'иям', 'ям', 'ием', 'ем', 'ам', 'ом', 'о', 'у', 'ах', 'иях', 'ях', 'ы', 'ь', 'ию',
+    'ью', 'ю', 'ия', 'ья', 'я']),
+  derivational: byLength(['ост', 'ость']),
+  tidy: byLength(['ейш', 'ейше', 'н', 'ь']),
+};
+
+// Where the longest ending from `list` starts, if it lies at or after `lim`.
+// As in Snowball, a match whose condition fails is not retried shorter: an
+// ending from `afterAYa` counts only right after а or я.
+function ending(w, lim, list, afterAYa) {
+  for (const e of list) {
+    const at = w.length - e.length;
+    if (at < lim || !w.endsWith(e)) continue;
+    if (afterAYa?.has(e) && !(at - 1 >= lim && (w[at - 1] === 'а' || w[at - 1] === 'я'))) return null;
+    return at;
+  }
+  return null;
+}
+
+function snowballRu(word) {
+  let w = word.replace(/ё/g, 'е');
+  // RV starts after the first vowel, R2 after vowel, consonant, vowel, consonant.
+  const n = w.length;
+  let i = 0, rv = n, r2 = n;
+  while (i < n && !RU_VOWEL.has(w[i])) i++;
+  if (i < n) {
+    rv = ++i;
+    while (i < n && RU_VOWEL.has(w[i])) i++;
+    if (i < n) {
+      i++;
+      while (i < n && !RU_VOWEL.has(w[i])) i++;
+      if (i < n) {
+        i++;
+        while (i < n && RU_VOWEL.has(w[i])) i++;
+        if (i < n) r2 = i + 1;
+      }
+    }
+  }
+  let at = ending(w, rv, RU.gerund, RU_GERUND1);
+  if (at !== null) w = w.slice(0, at);
+  else {
+    at = ending(w, rv, RU.reflexive);
+    if (at !== null) w = w.slice(0, at);
+    at = ending(w, rv, RU.adjective);
+    if (at !== null) {
+      w = w.slice(0, at);
+      at = ending(w, rv, RU.participle, RU_PARTICIPLE1);
+      if (at !== null) w = w.slice(0, at);
+    } else {
+      at = ending(w, rv, RU.verb, RU_VERB1);
+      if (at === null) at = ending(w, rv, RU.noun);
+      if (at !== null) w = w.slice(0, at);
+    }
+  }
+  if (w.length > rv && w.endsWith('и')) w = w.slice(0, -1);
+  at = ending(w, Math.max(rv, r2), RU.derivational);
+  if (at !== null) w = w.slice(0, at);
+  at = ending(w, rv, RU.tidy);
+  if (at !== null) {
+    const e = w.slice(at);
+    if (e === 'ь') w = w.slice(0, at);
+    else if (e === 'н') { if (at - 1 >= rv && w[at - 1] === 'н') w = w.slice(0, at); }
+    else {
+      w = w.slice(0, at);
+      if (w.length - 2 >= rv && w.endsWith('нн')) w = w.slice(0, -1);
+    }
+  }
+  return w;
+}
+
+// The same few thousand words make up most of a history; stem each once.
+const stemCache = new Map();
+function stem(word) {
+  if (!RU_WORD.test(word)) return word;
+  let s = stemCache.get(word);
+  if (s === undefined) {
+    s = snowballRu(word);
+    if (stemCache.size < 200000) stemCache.set(word, s);
+  }
+  return s;
+}
 
 function variants(raw) {
   // Returns [full, ...subtokens] for one whitespace-delimited word.
@@ -406,7 +512,11 @@ async function buildIndex({ full = false, quiet = false } = {}) {
         return (_index = prev);
       }
     }
-    return await update(files, usable(prev) ? prev : null, tmp, t0, quiet);
+    // An index of another layout is no use to build on, and holding it through a
+    // full build would add its whole size to the peak.
+    const base = usable(prev) ? prev : null;
+    cur = prev = null;
+    return await update(files, base, tmp, t0, quiet);
   } finally {
     for (const p of Object.values(tmp)) { try { fs.unlinkSync(p); } catch { /* renamed or never written */ } }
     unlock();
@@ -677,13 +787,20 @@ async function update(files, old, tmp, t0, quiet) {
   const maxDf = Math.max(4, Math.floor(N * MAX_DF_RATIO));
   const post = {};
   let common = 0;
+  // The Cyrillic part of the vocabulary, for stem matching at query time:
+  // listing every key of a 200k-term index costs a search 75 ms, this list a
+  // few. Sorted, so an update and a rebuild store the same one.
+  const ru = [];
   for (const [t, arr] of postings) {
     if (arr.length / 2 > maxDf) common++;
     post[t] = arr;
+    const c = t.charCodeAt(0);
+    if (c >= 0x430 && c <= 0x451 && RU_WORD.test(t)) ru.push(t);
   }
+  ru.sort();
 
   const index = { v: IDXV, N, avgdl, dl: out.dl, offsets: out.offsets, dx: out.dx, dfld: out.dfld,
-                  exchanges: out.exchanges, sessions: out.sessions, src: out.src, postings: post,
+                  exchanges: out.exchanges, sessions: out.sessions, src: out.src, postings: post, ru,
                   built: new Date().toISOString(), bytesRead, files: out.src.length, docsBytes: written };
   await writeIndex(tmp.index, index);
   // Documents first, then the index that points into them. The resume state
@@ -772,7 +889,52 @@ function scoreDocs(idx, query) {
       }
     }
   }
-  return { scores, hitFull, full, weights, idfOf };
+  // Each Cyrillic word also scores through its stem: one term whose postings
+  // are those of every indexed form with that stem, tf summed per chunk. An
+  // exact form scores twice, through itself and through the stem, so it stays
+  // ahead of a form that merely shares the stem. A stem hit covers the word it
+  // came from, but a word the corpus never spells exactly that way stays out
+  // of coverage as before: the stem can add to a chunk's coverage, never take
+  // any away.
+  const byStem = new Map();
+  for (const w of full) {
+    if (!RU_WORD.test(w)) continue;
+    const s = stem(w);
+    if (!byStem.has(s)) byStem.set(s, []);
+    byStem.get(s).push(w);
+  }
+  const tfsOf = stemPostings(idx, [...byStem.keys()]);
+  for (const [s, words] of byStem) {
+    const tfs = tfsOf.get(s);
+    const df = tfs.size;
+    if (!df || df > maxDf) continue;
+    const idf = Math.log(1 + (idx.N - df + 0.5) / (df + 0.5));
+    for (const [id, tf] of tfs) {
+      const norm = (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * (idx.dl[id] / idx.avgdl)));
+      scores.set(id, (scores.get(id) || 0) + STEM_QUERY_WEIGHT * idf * norm);
+      let h = hitFull.get(id);
+      if (!h) { h = new Set(); hitFull.set(id, h); }
+      for (const w of words) h.add(w);
+    }
+  }
+  return { scores, hitFull, full, weights, idfOf, stems: [...byStem.keys()] };
+}
+
+// For each stem, chunk id -> summed tf over every indexed form with that stem.
+// A form starts with its stem (Snowball only cuts endings, and reads ё as е),
+// so a prefix test leaves a handful of the Cyrillic vocabulary to stem.
+function stemPostings(idx, stems) {
+  const out = new Map(stems.map((s) => [s, new Map()]));
+  if (!stems.length) return out;
+  for (const t of idx.ru || []) {
+    const plain = t.includes('ё') ? t.replace(/ё/g, 'е') : t;
+    if (!stems.some((s) => plain.startsWith(s))) continue;
+    const tfs = out.get(stem(t));
+    if (!tfs) continue;
+    const arr = idx.postings[t];
+    for (let i = 0; i < arr.length; i += 2) tfs.set(arr[i], (tfs.get(arr[i]) || 0) + arr[i + 1]);
+  }
+  return out;
 }
 
 // Roll chunk scores up one level: the best chunk dominates, corroborating
@@ -808,8 +970,11 @@ function search(query, opts = {}) {
   if (!idx) throw new Error('no index yet; run: ccfind.mjs index');
   const limit = opts.limit ?? 10;
   const group = opts.group === 'exchange' ? 'exchange' : 'session';
-  const { scores, hitFull, full, idfOf } = scoreDocs(idx, query);
-  const empty = { terms: full, group, hits: [], relevant: 0, weak: 0, total: 0,
+  const { scores, hitFull, full, idfOf, stems } = scoreDocs(idx, query);
+  // What the snippet and the table look for in a chunk: the words as typed, and
+  // the stems that let other forms of them match.
+  const look = [...new Set([...full, ...stems])];
+  const empty = { terms: look, group, hits: [], relevant: 0, weak: 0, total: 0,
                   docsScored: 0, exchangesScored: 0, sessionsScored: 0 };
   if (!scores.size) return empty;
 
@@ -920,7 +1085,7 @@ function search(query, opts = {}) {
       prompt: x.t,
       field: FIELDS[idx.dfld[g.best.id]],
       sidechain: !!doc.sc,
-      snippet: snippet(doc.t, full),
+      snippet: snippet(doc.t, look),
       opening: open && open.t !== x.t ? open.t : null,
       turns: s.n || null,
       // Two different things, and the difference is the whole point: `/resume`
@@ -934,13 +1099,13 @@ function search(query, opts = {}) {
   // `total` stays what it always was - everything that matched after the
   // filters - so a caller can still say how wide the field was. `relevant` is
   // what survived the gate, `weak` what it cut.
-  return { terms: full, group, hits, relevant, weak: groups.length - relevant,
+  return { terms: look, group, hits, relevant, weak: groups.length - relevant,
            total: groups.length, docsScored: scores.size,
            exchangesScored: byX.size, sessionsScored: new Set(xRanked.map((g) => idx.exchanges[g.xi].si)).size };
 }
 
 function snippet(text, terms, width = 260) {
-  const low = text.toLowerCase();
+  const low = text.toLowerCase().replace(/ё/g, 'е');
   let best = 0, bestScore = -1;
   for (let i = 0; i < Math.max(1, low.length - width / 2); i += 40) {
     const win = low.slice(i, i + width);
@@ -1209,7 +1374,7 @@ function fragment(text, terms, width) {
   const raw = String(text || '');
   const cut = raw.endsWith('...');
   const flat = clean(raw.replace(/^\.\.\./, '').replace(/\.\.\.$/, ''));
-  const low = flat.toLowerCase();
+  const low = flat.toLowerCase().replace(/ё/g, 'е');
   let at = -1;
   for (const t of terms) {
     const i = low.indexOf(t);

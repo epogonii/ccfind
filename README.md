@@ -380,6 +380,8 @@ Delete the directory to reset. Nothing else is written, anywhere.
   them. A transcript that shrank or was replaced is noticed and read again whole;
   one edited in place more than a kilobyte before the point the last run read up
   to is not, until `index --full`.
+- Russian words match their other inflected forms through a Snowball stem, with
+  an exact form ranked first; words in other languages match only as written.
 - BM25 is lexical. A query sharing no words with the conversation will not match
   it - there are no embeddings and no API calls.
 - Terms appearing in more than 40% of chunks are ignored when ranking.

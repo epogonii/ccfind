@@ -248,6 +248,9 @@ or when the query looks like it needs a couple of tries.
 
 ## Notes
 
+- A Russian word also matches its other forms - `алертах` finds sessions that
+  only said `алерты` - while an exact form still ranks first. Other words match
+  as written, so there is no need to retry a query in another word form.
 - `sidechain: true` marks a subagent transcript rather than the main thread.
 - Injected context (system reminders, hook output, slash-command wrappers) is
   stripped before indexing, so hits are on real conversation.

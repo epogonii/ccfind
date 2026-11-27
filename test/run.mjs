@@ -734,6 +734,27 @@ eq('nothing is left staged or locked after them', leftovers().join(','), '');
 eq('their result is searchable', list(json(['search', 'pellucidwrack'])), G(1));
 sameAsFull('two updates at once');
 
+// ------------------------------------------------------- Russian word forms
+
+// The index keeps words as written. A Cyrillic word in a query also matches
+// the other forms of it through its Snowball stem, but an exact form has to
+// stay ahead of one that only shares the stem, and nothing Latin may move.
+write('-home-dev-ops', G(8), opsSession(G(8), 'ops forms one', [['почему молчат алерты квакозябры', 'канал отключён']]));
+write('-home-dev-ops', G(9), opsSession(G(9), 'ops forms two', [['настройка алертов квакозябры', 'готово']]));
+write('-home-dev-ops', G(0), opsSession(G(0), 'ops forms three', [['про алертах квакозябры ещё раз', 'ещё']]));
+r = run(['index']);
+eq('an inflected form finds every session with another form of the word',
+  list(json(['search', 'алертами', '--all'])), [G(8), G(9), G(0)].sort().join(','));
+eq('the exact form ranks first', ids(json(['search', 'алертов', '--all']))[0], G(9));
+eq('and the other forms still come back', ids(json(['search', 'алертов', '--all'])).length, 3);
+eq('ё and е are the same letter to the stem', list(json(['search', 'еще', '--all', '--project', 'ops'])), G(0));
+const stemmed = json(['search', 'алертами']).j;
+ok('the snippet lands on the form the session used', stemmed.hits.every((h) => /алерт/i.test(h.snippet)),
+  stemmed.hits.map((h) => h.snippet).join(' | '));
+eq('a Latin query gets no stems', JSON.stringify(json(['search', 'zorblatt rollouts']).j.terms), '["zorblatt","rollouts"]');
+eq('and a Cyrillic one gets its stem', JSON.stringify(json(['search', 'алертами']).j.terms), '["алертами","алерт"]');
+sameAsFull('Russian word forms');
+
 fs.rmSync(OPS, { recursive: true, force: true });
 r = run(['index']);
 ok('removing the section\'s sessions is an update as well', updated(r.err), r.err);

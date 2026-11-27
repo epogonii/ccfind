@@ -29,6 +29,17 @@ to the plugin directory in one sitting, and this log keeps the real steps.
   was never indexed. On the history above that lost three entries of one
   session.
 
+- A Russian word in a query also matches the other forms of it. The index
+  keeps words as written, and at query time a Cyrillic word adds one term made
+  of every indexed form sharing its Snowball stem, at 0.35 of the weight of an
+  exact hit, so the exact form still ranks first. A stem hit can add to a
+  session's coverage but never lowers it. On 20 Russian questions paraphrasing
+  topics of known sessions, the right session's mean reciprocal rank went from
+  0.841 to 0.898 and none ranked lower; on 27 queries taken from those
+  sessions' summaries nothing moved, and queries without Cyrillic rank exactly
+  as before. Stemming the index itself was tried first and dropped: it pulled
+  long sessions full of generic words to the top and took MRR to 0.772.
+
 - Words in more than 40% of chunks are skipped when ranking rather than dropped
   from the index, since an update cannot bring back a list a build threw away.
   Sessions are indexed in sorted path order, so hits with exactly equal scores
