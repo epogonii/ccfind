@@ -22,7 +22,7 @@ const PROJECTS = path.join(CONFIG, 'projects');
 const STORE = path.join(CONFIG, 'ccfind');
 const DOCS = path.join(STORE, 'docs.jsonl');
 const INDEX = path.join(STORE, 'index.bin');
-const OLD_INDEX = path.join(STORE, 'index.json.gz');   // 0.20 and older
+const OLD_INDEX = path.join(STORE, 'index.json.gz');   // before index.bin
 const STATE = path.join(STORE, 'state.json');
 // Held for the length of one rebuild. SKILL.md has every session run `index`
 // before it searches, so two sessions starting together is the ordinary case,
@@ -422,7 +422,19 @@ function readLines(abs, start, end, onLine) {
 // The index as it is on disk, past the in-process cache. A builder that waited
 // for the lock has to work from what the last builder wrote.
 function loadIndex() {
-  try { return parseIndex(fs.readFileSync(INDEX)); } catch { return null; }
+  let idx = null;
+  try { idx = parseIndex(fs.readFileSync(INDEX)); } catch { return null; }
+  // An update merges by term order and a lookup bisects on it, so a builder
+  // checks it before trusting the file; one string compare per term.
+  if (idx.v === IDXV) {
+    let prev = idx.T ? termAt(idx, 0) : '';
+    for (let i = 1; i < idx.T; i++) {
+      const t = termAt(idx, i);
+      if (byTerm(prev, t) >= 0) return null;
+      prev = t;
+    }
+  }
+  return idx;
 }
 
 // An index an update can start from: this layout, with the document file it
@@ -926,7 +938,10 @@ async function update(files, old, tmp, t0, quiet) {
 let _index = null;
 function readIndex() {
   if (_index) return _index;
-  if (!fs.existsSync(INDEX)) return null;
+  if (!fs.existsSync(INDEX)) {
+    if (fs.existsSync(OLD_INDEX)) throw new Error('the index was built by an older ccfind - run: ccfind.mjs index');
+    return null;
+  }
   let idx = null;
   try { idx = parseIndex(fs.readFileSync(INDEX)); } catch { /* said below */ }
   if (!idx || idx.v !== IDXV) throw new Error('the index is unreadable - run: ccfind.mjs index');

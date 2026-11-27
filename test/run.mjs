@@ -589,6 +589,34 @@ for (const [what, bytes] of Object.entries(damaged)) {
 }
 eq('search works after the damage is rebuilt', run(['stats']).status, 0);
 
+// Two terms swapped leave every length and range intact; only their order
+// gives them away, and a lookup that bisects would miss both.
+{
+  const b = Buffer.from(fs.readFileSync(INDEX));
+  const hl = b.readUInt32LE(4);
+  const head = JSON.parse(b.toString('utf8', 8, 8 + hl));
+  const base = Math.ceil((8 + hl) / 8) * 8;
+  const toff = new Uint32Array(b.buffer.slice(b.byteOffset + base + head.sections.toff[0], b.byteOffset + base + head.sections.toff[0] + head.sections.toff[1] * 4));
+  const at = base + head.sections.tblob[0];
+  // find two neighbouring terms of the same length and swap their bytes
+  let i = 0;
+  while (i + 2 < toff.length && toff[i + 1] - toff[i] !== toff[i + 2] - toff[i + 1]) i++;
+  const len = toff[i + 1] - toff[i];
+  const first = Buffer.from(b.subarray(at + toff[i], at + toff[i] + len));
+  b.copy(b, at + toff[i], at + toff[i + 1], at + toff[i + 1] + len);
+  first.copy(b, at + toff[i + 1]);
+  fs.writeFileSync(INDEX, b);
+  r = run(['index']);
+  ok('terms out of order make index rebuild', r.status === 0 && /indexed \d+ sessions/.test(r.err), r.err);
+}
+
+// An index from before index.bin is named for what it is.
+fs.renameSync(INDEX, path.join(STORE, 'index.json.gz'));
+r = run(['search', 'zorblatt']);
+ok('an old-format index says so', r.status === 1 && /built by an older ccfind - run: ccfind.mjs index/.test(r.err), r.err);
+r = run(['index']);
+ok('and index replaces it', r.status === 0 && !fs.existsSync(path.join(STORE, 'index.json.gz')) && fs.existsSync(INDEX), r.err);
+
 // The documents file the offsets point into is checked against the size
 // recorded at build time, so a truncated one is rebuilt rather than served.
 fs.truncateSync(DOCS, 10);
