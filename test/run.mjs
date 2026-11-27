@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -599,6 +600,144 @@ ok('and both report a rebuild', both.every((b) => /indexed 6 sessions/.test(b.er
 eq('nothing is left staged or locked', leftovers().join(','), '');
 eq('the result is searchable', list(json(['search', 'quibblesnap'])), QUOTED);
 eq('and stats reads it', run(['stats']).status, 0);
+
+// ------------------------------------------------------- updates in place
+
+// An update reads only what changed since the last run. Whatever path it takes
+// through a case, it has to leave the index a full rebuild of the same files
+// writes, so every case ends the same way: snapshot what the update wrote,
+// rebuild from nothing, compare the two whole. The sessions here are their own
+// and are gone again at the end, so the sections after this one see the corpus
+// they always did.
+function snapshot() {
+  const idx = JSON.parse(zlib.gunzipSync(fs.readFileSync(INDEX)));
+  delete idx.built;
+  const post = idx.postings;
+  idx.postings = Object.keys(post).sort().map((k) => [k, post[k]]);
+  return `${JSON.stringify(idx)}\n${fs.readFileSync(DOCS, 'utf8')}`;
+}
+function firstDifference(a, b) {
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  return `differ at ${i}: ${JSON.stringify(a.slice(Math.max(0, i - 80), i + 80))}\nvs ${JSON.stringify(b.slice(Math.max(0, i - 80), i + 80))}`;
+}
+function sameAsFull(name) {
+  const upd = snapshot();
+  const r = run(['index', '--full']);
+  eq(`${name}: the full rebuild runs`, r.status, 0);
+  const full = snapshot();
+  ok(`${name}: the update wrote what a full rebuild writes`, upd === full, firstDifference(upd, full));
+}
+const updated = (err) => /indexed \d+ sessions, [\d.]+ MB of transcripts, [\d.]+ MB of it read/.test(err);
+
+const OPS = path.join(CONFIG, 'projects', '-home-dev-ops');
+const G = (n) => `8${n}${n}${n}${n}${n}${n}${n}-${n}${n}${n}${n}-4${n}${n}${n}-8${n}${n}${n}-${String(n).repeat(12)}`;
+const file = (id) => path.join(OPS, `${id}.jsonl`);
+const line = (e) => `${JSON.stringify(e)}\n`;
+const turn = (id, uuid, text, role = 'user') => ({
+  sessionId: id, type: role, uuid, parentUuid: null, cwd: '/home/dev/ops', gitBranch: 'main', timestamp: iso(DAY),
+  message: { role, content: [{ type: 'text', text }] },
+});
+const opsSession = (id, title, turns) => session({ project: '-home-dev-ops', id, title, cwd: '/home/dev/ops', at: 2 * DAY, turns });
+
+write('-home-dev-ops', G(1), opsSession(G(1), 'ops growth', [['the first ops question', 'the first ops answer']]));
+write('-home-dev-ops', G(2), opsSession(G(2), 'ops halves', [['a question before the split', 'an answer before the split']]));
+write('-home-dev-ops', G(3), [turn(G(3), 'n1', 'a session that starts without a name')]);
+write('-home-dev-ops', G(4), [{ type: 'ai-title', aiTitle: 'bollardtitle only', sessionId: G(4) }]);
+write('-home-dev-ops', G(5), opsSession(G(5), 'ops rewrite', [['gristlepane before the rewrite', 'noted']]));
+write('-home-dev-ops', G(6), opsSession(G(6), 'ops shrink', [['kept before the cut', 'kept'], ['tumbrelfoss after the cut', 'gone soon']]));
+write('-home-dev-ops', G(7), opsSession(G(7), 'ops delete', [['wainscotgrue will be deleted', 'fine']]));
+r = run(['index']);
+ok('new transcripts are added by an update', updated(r.err), r.err);
+sameAsFull('new transcripts');
+
+fs.appendFileSync(file(G(1)), line(turn(G(1), 'g1', 'grommetwhistle on a line boundary'))
+  + line(turn(G(1), 'g2', 'answered on the boundary', 'assistant')));
+r = run(['index']);
+ok('a grown transcript is read on from where the last run stopped', updated(r.err), r.err);
+ok('and only the new part is read', /, 0\.0 MB of it read/.test(r.err), r.err);
+eq('the new turn is searchable', list(json(['search', 'grommetwhistle'])), G(1));
+sameAsFull('growth on a line boundary');
+
+// Cut inside a two-byte Cyrillic letter: the first run must leave the half
+// line alone, and the second must pick it up whole.
+const halves = Buffer.from(line(turn(G(2), 'h1', 'splintergaff в двух записях')));
+const cut = halves.indexOf(Buffer.from('в')) + 1;
+fs.appendFileSync(file(G(2)), halves.subarray(0, cut));
+r = run(['index']);
+ok('a half-written last line does not stop the update', r.status === 0 && updated(r.err), r.err);
+eq('and is not indexed yet', ids(json(['search', 'splintergaff'])).length, 0);
+fs.appendFileSync(file(G(2)), halves.subarray(cut));
+r = run(['index']);
+ok('the finished line is read on the next update', updated(r.err), r.err);
+eq('and found', list(json(['search', 'splintergaff'])), G(2));
+eq('with its Cyrillic intact', list(json(['search', 'записях'])), G(2));
+sameAsFull('growth that ended mid-line');
+
+// U+2028 is a line break to readline and plain text to JSON. The entry holding
+// it has to survive as one line.
+fs.appendFileSync(file(G(1)), line(turn(G(1), 'c1', `вентиляторум 🚀 crosses\u2028a separatorquux`)));
+r = run(['index']);
+ok('Cyrillic and emoji go through an update', updated(r.err), r.err);
+eq('the Cyrillic word is found', list(json(['search', 'вентиляторум'])), G(1));
+eq('a line holding U+2028 is indexed whole', list(json(['search', 'separatorquux'])), G(1));
+sameAsFull('Cyrillic, emoji and U+2028');
+
+fs.appendFileSync(file(G(3)), line({ type: 'custom-title', customTitle: 'plinthmarrow notes', sessionId: G(3) }));
+r = run(['index']);
+eq('a title given after the first index is searchable', list(json(['search', 'plinthmarrow'])), G(3));
+sameAsFull('a title set after the first index');
+fs.appendFileSync(file(G(3)), line({ type: 'custom-title', customTitle: 'quoinbracket notes', sessionId: G(3) }));
+r = run(['index']);
+eq('a renamed session is found by its new title', list(json(['search', 'quoinbracket'])), G(3));
+eq('and no longer by the old one', ids(json(['search', 'plinthmarrow'])).length, 0);
+sameAsFull('a renamed session');
+
+fs.appendFileSync(file(G(4)), line(turn(G(4), 't1', 'the title-only session gets a question')));
+r = run(['index']);
+ok('a title-only session that gains a turn is an update', updated(r.err), r.err);
+eq('and keeps its title', list(json(['search', 'bollardtitle'])), G(4));
+eq('and its new turn is found', list(json(['search', 'title-only'])), G(4));
+sameAsFull('a title-only session that gains a conversation');
+
+write('-home-dev-ops', G(5), opsSession(G(5), 'ops rewrite', [['brindlecask after the rewrite', 'noted'],
+  ['and a longer file than before', 'so it looks like growth by size alone']]));
+r = run(['index']);
+ok('a rewritten transcript goes through an update', updated(r.err), r.err);
+eq('its old words are gone', ids(json(['search', 'gristlepane'])).length, 0);
+eq('its new ones are found', list(json(['search', 'brindlecask'])), G(5));
+sameAsFull('a rewritten transcript');
+
+const keep = fs.readFileSync(file(G(6)), 'utf8').split('\n').slice(0, 3).join('\n') + '\n';
+fs.writeFileSync(file(G(6)), keep);
+r = run(['index']);
+ok('a shrunk transcript goes through an update', updated(r.err), r.err);
+eq('what was cut is gone', ids(json(['search', 'tumbrelfoss'])).length, 0);
+sameAsFull('a shrunk transcript');
+
+fs.unlinkSync(file(G(7)));
+r = run(['index']);
+ok('a deleted transcript goes through an update', updated(r.err), r.err);
+eq('and its words leave with it', ids(json(['search', 'wainscotgrue'])).length, 0);
+sameAsFull('a deleted transcript');
+
+fs.appendFileSync(file(G(1)), line(turn(G(1), 'p1', 'pellucidwrack from two updates at once')));
+const pair = await Promise.all([0, 1].map(() => new Promise((resolve) => {
+  const p = spawn(process.execPath, [CLI, 'index'], { env: BASE_ENV });
+  let err = '';
+  p.stderr.on('data', (d) => { err += d; });
+  p.on('close', (code) => resolve({ code, err }));
+})));
+ok('two updates at once both exit 0', pair.every((b) => b.code === 0), JSON.stringify(pair));
+ok('and one of them does the work', pair.some((b) => updated(b.err)), JSON.stringify(pair));
+eq('nothing is left staged or locked after them', leftovers().join(','), '');
+eq('their result is searchable', list(json(['search', 'pellucidwrack'])), G(1));
+sameAsFull('two updates at once');
+
+fs.rmSync(OPS, { recursive: true, force: true });
+r = run(['index']);
+ok('removing the section\'s sessions is an update as well', updated(r.err), r.err);
+sameAsFull('the corpus as it was');
 
 // ------------------------------------------------------- the calling model
 

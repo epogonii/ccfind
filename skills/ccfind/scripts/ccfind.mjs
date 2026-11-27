@@ -6,9 +6,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import readline from 'node:readline';
+import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 const HOME = os.homedir();
@@ -33,7 +35,7 @@ const LOCK = path.join(STORE, 'index.lock');
 // scrollback from a grep that happened to print the word.
 const FIELD_WEIGHT = { title: 3.5, prompt: 3.0, answer: 1.5, thinking: 0.7, tool: 1.0, output: 0.5, summary: 0.4 };
 const FIELDS = ['title', 'prompt', 'answer', 'thinking', 'tool', 'output', 'summary'];
-const IDXV = 4;
+const IDXV = 5;
 const CHUNK = 1000;           // chars per indexed chunk
 const MAX_TOOL_INPUT = 2000;  // truncate tool args
 const MAX_TOOL_OUTPUT = 16000;// truncate tool results
@@ -226,35 +228,123 @@ function chunks(text) {
 
 // ---------------------------------------------------------------- index build
 
-// The index on disk, if it was built from exactly these transcripts as they are
-// now; null when anything changed, is missing, or cannot be read. An index
-// written by an older field layout cannot be trusted even when every transcript
-// is unchanged: field ids shift and weights move with them.
-function currentIndex(files) {
-  const prev = readJSON(STATE, {});
-  if (Object.keys(prev).length !== files.length) return null;
-  for (const rel of files) {
-    const st = safeStat(path.join(PROJECTS, rel));
-    const p = prev[rel];
-    if (!st || !p || p.size !== st.size || p.mtimeMs !== st.mtimeMs) return null;
+// Transcripts only ever grow, so an update reads only what was added since the
+// last build. The index keeps, per file, how far it has read, what the parser
+// knew at that point, and a fingerprint of the bytes just before it. A file
+// that shrank or whose earlier bytes changed is read again from the start, and
+// a file that is gone takes its documents with it. Whichever way it gets
+// there, an update writes the index a full rebuild of the same files would.
+const READ_CHUNK = 8 << 20;
+const PRINT_BYTES = 1024;
+
+function listTranscripts() {
+  const files = [];
+  for (const dir of safeReaddir(PROJECTS)) {
+    const dp = path.join(PROJECTS, dir);
+    if (!safeStat(dp)?.isDirectory()) continue;
+    for (const f of safeReaddir(dp)) {
+      if (f.endsWith('.jsonl')) files.push(path.join(dir, f));
+    }
   }
-  if (!fs.existsSync(DOCS) || !fs.existsSync(INDEX)) return null;
-  let cached = null;
-  try { cached = readIndex(); } catch { /* half-written or corrupt: rebuild */ }
-  // The document file the offsets point into has to be the one written with
-  // them; a size recorded at build time is the cheap way to know. Indexes from
-  // before the size was recorded are still taken at their word.
-  const docsOk = cached?.docsBytes === undefined || cached.docsBytes === safeStat(DOCS)?.size;
-  if (cached && cached.v === IDXV && docsOk) return cached;
-  _index = null;
-  return null;
+  // readdir order is whatever the file system keeps. Sorted, a session lands in
+  // the same place whether the index was updated or rebuilt.
+  return files.sort();
 }
 
-// One rebuild at a time. Two builders writing the same files interleave, and
+// A hash of the bytes just before `done`. A file that only grew still has
+// them; one replaced wholesale, as a sync tool does, almost never does, and
+// size alone cannot tell the two apart.
+function printOf(abs, done) {
+  const n = Math.min(done, PRINT_BYTES);
+  if (!n) return '';
+  let fd = null;
+  try {
+    fd = fs.openSync(abs, 'r');
+    const buf = Buffer.alloc(n);
+    const got = fs.readSync(fd, buf, 0, n, done - n);
+    return crypto.createHash('sha1').update(buf.subarray(0, got)).digest('base64');
+  } catch {
+    return null;
+  } finally { if (fd !== null) fs.closeSync(fd); }
+}
+
+// Calls onLine for every line in [start, end) and returns the offset just past
+// the last one it took. Offsets come from Buffers, since a string's length is
+// not its size in bytes once Cyrillic is involved, and readline cannot report
+// where it is in the file. Splitting on newline bytes alone also keeps a line
+// whole when its text holds U+2028 or U+2029, which readline breaks lines on.
+// A last line without a newline is taken only if it parses: then the file just
+// lacks a trailing newline. Anything else is a write still in progress, and the
+// next update reads it from the returned offset.
+function readLines(abs, start, end, onLine) {
+  let done = start;
+  if (end <= start) return done;
+  const fd = fs.openSync(abs, 'r');
+  try {
+    let buf = Buffer.allocUnsafe(Math.min(READ_CHUNK, end - start));
+    let base = start, len = 0;
+    while (base + len < end) {
+      if (len === buf.length) {
+        const bigger = Buffer.allocUnsafe(buf.length * 2);
+        buf.copy(bigger, 0, 0, len);
+        buf = bigger;
+      }
+      const got = fs.readSync(fd, buf, len, Math.min(buf.length - len, end - base - len), base + len);
+      if (!got) break;
+      len += got;
+      const view = buf.subarray(0, len);
+      let from = 0, nl;
+      while ((nl = view.indexOf(10, from)) !== -1) {
+        if (nl > from) onLine(buf.toString('utf8', from, nl));
+        from = nl + 1;
+      }
+      if (from) {
+        done = base + from;
+        buf.copy(buf, 0, from, len);
+        base += from;
+        len -= from;
+      }
+    }
+    if (len) {
+      const last = buf.toString('utf8', 0, len);
+      let whole = true;
+      try { JSON.parse(last); } catch { whole = false; }
+      if (whole) { onLine(last); done = base + len; }
+    }
+  } finally { fs.closeSync(fd); }
+  return done;
+}
+
+// The index as it is on disk, past the in-process cache. A builder that waited
+// for the lock has to work from what the last builder wrote.
+function loadIndex() {
+  try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(INDEX))); } catch { return null; }
+}
+
+// An index an update can start from: this layout, with the document file it
+// was written with.
+function usable(idx) {
+  return !!idx && idx.v === IDXV && Array.isArray(idx.src) && safeStat(DOCS)?.size === idx.docsBytes;
+}
+
+// True when the stored index covers exactly these transcripts as they are now.
+function upToDate(idx, files) {
+  if (!usable(idx) || idx.src.length !== files.length) return false;
+  for (let i = 0; i < files.length; i++) {
+    const s = idx.src[i];
+    const st = safeStat(path.join(PROJECTS, files[i]));
+    if (!st || s.rel !== files[i] || s.size !== st.size || s.mtimeMs !== st.mtimeMs) return false;
+  }
+  return true;
+}
+
+const sameFile = (a, b) => !!a && !!b && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+
+// One update at a time. Two builders writing the same files interleave, and
 // whichever wins the last rename leaves a document list that belongs to the
 // other's index. A lock left behind by a process that died is broken as soon as
 // its pid is gone, and after a few minutes regardless, so a crash costs a wait
-// and not a store that never rebuilds again.
+// and not a store that never updates again.
 const LOCK_STALE_MS = 5 * 60 * 1000;
 function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
@@ -286,20 +376,16 @@ async function lockStore() {
 async function buildIndex({ full = false, quiet = false } = {}) {
   const t0 = Date.now();
   fs.mkdirSync(STORE, { recursive: true });
+  const files = listTranscripts();
 
-  const files = [];
-  for (const dir of safeReaddir(PROJECTS)) {
-    const dp = path.join(PROJECTS, dir);
-    if (!safeStat(dp)?.isDirectory()) continue;
-    for (const f of safeReaddir(dp)) {
-      if (f.endsWith('.jsonl')) files.push(path.join(dir, f));
+  let seen = null, cur = null;
+  if (!full) {
+    seen = safeStat(INDEX);
+    cur = loadIndex();
+    if (upToDate(cur, files)) {
+      if (!quiet) console.error(`ccfind: index up to date (${files.length} transcripts)`);
+      return (_index = cur);
     }
-  }
-
-  let cached = full ? null : currentIndex(files);
-  if (cached) {
-    if (!quiet) console.error(`ccfind: index up to date (${files.length} transcripts)`);
-    return cached;
   }
 
   const unlock = await lockStore();
@@ -308,160 +394,313 @@ async function buildIndex({ full = false, quiet = false } = {}) {
   // written, and a build that dies leaves the previous index untouched.
   const tmp = { docs: `${DOCS}.${process.pid}.tmp`, index: `${INDEX}.${process.pid}.tmp` };
   try {
-    // The wait may have been for another process doing exactly this rebuild.
-    cached = full ? null : currentIndex(files);
-    if (cached) {
-      if (!quiet) console.error(`ccfind: index up to date (${files.length} transcripts, rebuilt by another ccfind)`);
-      return cached;
+    // The wait may have been for another process doing this very update. Its
+    // result, not the copy read before the wait, is what to build on; the copy
+    // is reused only when the file is provably the same one.
+    let prev = null;
+    if (!full) {
+      if (sameFile(seen, safeStat(INDEX))) prev = cur;
+      else { cur = null; prev = loadIndex(); }
+      if (upToDate(prev, files)) {
+        if (!quiet) console.error(`ccfind: index up to date (${files.length} transcripts, rebuilt by another ccfind)`);
+        return (_index = prev);
+      }
     }
-    return await rebuild(files, tmp, t0, quiet);
+    return await update(files, usable(prev) ? prev : null, tmp, t0, quiet);
   } finally {
     for (const p of Object.values(tmp)) { try { fs.unlinkSync(p); } catch { /* renamed or never written */ } }
     unlock();
   }
 }
 
-// v0.1 rebuilds whole corpus on any change: roughly 13 MB/s measured, and a
-// correct incremental merge is only worth writing once the on-disk format
-// settles.
-async function rebuild(files, tmp, t0, quiet) {
+// Gzipped JSON, written a megabyte at a time. Built as one string, the text,
+// its UTF-8 copy and the compressor's output were the peak of every build on a
+// large history. Level 1, because level 6 spent 2.4 s of each update on a
+// 1.5 GB history to save 2 MB.
+async function writeIndex(file, index) {
+  const gz = zlib.createGzip({ level: 1 });
+  const done = pipeline(gz, fs.createWriteStream(file));
+  done.catch(() => {});   // awaited below; a failure before that is not unhandled
+  let parts = [], size = 0;
+  const put = async (s) => {
+    parts.push(s);
+    size += s.length;
+    if (size < 1 << 20) return;
+    if (gz.destroyed) await done;
+    const more = gz.write(parts.join(''));
+    parts = []; size = 0;
+    // A full disk fails the pipeline while this waits; `done` carries that out.
+    if (!more) await Promise.race([once(gz, 'drain'), done]);
+  };
+  let sep = '{';
+  for (const k of Object.keys(index)) {
+    if (k !== 'postings') { await put(`${sep}${JSON.stringify(k)}:${JSON.stringify(index[k])}`); sep = ','; continue; }
+    await put(`${sep}"postings":`);
+    sep = ',';
+    let inner = '{';
+    for (const t of Object.keys(index.postings)) {
+      await put(`${inner}${JSON.stringify(t)}:${JSON.stringify(index.postings[t])}`);
+      inner = ',';
+    }
+    await put(inner === '{' ? '{}' : '}');
+  }
+  await put(sep === '{' ? '{}' : '}');
+  gz.end(parts.join(''));
+  await done;
+}
+
+// Old postings renumbered through `remap`, documents that left dropped, and the
+// new ones merged in by id. Both lists ascend, so the result is the list a full
+// build writes. With nothing to merge, the array is rewritten in place.
+function mergePostings(arr, remap, add) {
+  if (!add) {
+    let w = 0;
+    for (let i = 0; i < arr.length; i += 2) {
+      const id = remap[arr[i]];
+      if (!(id >= 0)) continue;
+      arr[w] = id;
+      arr[w + 1] = arr[i + 1];
+      w += 2;
+    }
+    arr.length = w;
+    return arr;
+  }
+  const out = [];
+  let j = 0;
+  for (let i = 0; i < arr.length; i += 2) {
+    const id = remap[arr[i]];
+    if (!(id >= 0)) continue;
+    while (j < add.length && add[j] < id) { out.push(add[j], add[j + 1]); j += 2; }
+    out.push(id, arr[i + 1]);
+  }
+  while (j < add.length) { out.push(add[j], add[j + 1]); j += 2; }
+  return out;
+}
+
+// One pass over the sorted transcripts. A file the old index holds as it is now
+// keeps its documents; one that only grew keeps them and is read on from where
+// the last build stopped; anything else is read whole. With no old index every
+// file is read whole, which is the full rebuild. Documents are restaged into a
+// file of this process's own, so the one on disk stays whole for readers, and
+// for a builder that outlived its lock.
+async function update(files, old, tmp, t0, quiet) {
+  const out = { sessions: [], src: [], exchanges: [], dx: [], dfld: [], dl: [], offsets: [] };
+  const fresh = new Map();   // term -> [new doc id, weighted tf, ...] for documents read in this pass
+  const remap = old ? new Int32Array(old.N).fill(-1) : null;   // old doc id -> new
+  const where = new Map();   // rel -> where the file's session sits in the old index
+  if (old) {
+    let d0 = 0, x0 = 0;
+    old.src.forEach((s, i) => { where.set(s.rel, { i, d0, x0 }); d0 += s.nd; x0 += s.nx; });
+  }
+
   const docsFd = fs.openSync(tmp.docs, 'w');
-  const state = {};
-  const sessions = [];      // {id, title, project, cwd, branch, first, last, n}
-  const sessionIdx = new Map();
-  const exchanges = [];     // {si, t, ts, n}
-  const dx = [];            // doc -> exchange index
-  const dfld = [];          // doc -> field id
-  const dl = [];
-  const offsets = [];
-  const postings = new Map();
-  let docId = 0, offset = 0, bytesRead = 0;
+  const oldFd = old ? fs.openSync(DOCS, 'r') : null;
+  const copyBuf = old ? Buffer.allocUnsafe(READ_CHUNK) : null;
+  let written = 0;   // bytes in tmp.docs
+  let wpos = 0;      // where the next document lands: written plus the pending run
+  let pend = null;   // kept documents next to each other in the old file, not copied yet
+  const flush = () => {
+    if (!pend) return;
+    let at = pend.from, left = pend.len;
+    while (left > 0) {
+      const n = fs.readSync(oldFd, copyBuf, 0, Math.min(left, copyBuf.length), at);
+      if (!n) throw new Error('the index and its documents do not match - run: ccfind.mjs index --full');
+      fs.writeSync(docsFd, copyBuf, 0, n, written);
+      written += n; at += n; left -= n;
+    }
+    pend = null;
+  };
 
   const pushDoc = (xi, field, text, ts, sc) => {
     const toks = tokenize(text);
-    if (!toks.length) return;
+    if (!toks.length) return false;
+    const id = out.dl.length;
     const tf = new Map();
     for (const t of toks) tf.set(t, (tf.get(t) || 0) + 1);
     const w = FIELD_WEIGHT[field] ?? 1.0;
     for (const [t, n] of tf) {
-      let arr = postings.get(t);
-      if (!arr) { arr = []; postings.set(t, arr); }
-      arr.push(docId, n * w);
+      let arr = fresh.get(t);
+      if (!arr) { arr = []; fresh.set(t, arr); }
+      arr.push(id, n * w);
     }
     const buf = Buffer.from(JSON.stringify({ t: text, ts, sc: sc ? 1 : 0 }) + '\n', 'utf8');
-    fs.writeSync(docsFd, buf);
-    offsets.push(offset, buf.length);
-    offset += buf.length;
-    dl.push(toks.length * w);
-    dx.push(xi);
-    dfld.push(FIELDS.indexOf(field));
-    exchanges[xi].n++;
-    docId++;
+    flush();
+    fs.writeSync(docsFd, buf, 0, buf.length, written);
+    out.offsets.push(wpos, buf.length);
+    written += buf.length;
+    wpos += buf.length;
+    out.dl.push(toks.length * w);
+    out.dx.push(xi);
+    out.dfld.push(FIELDS.indexOf(field));
+    out.exchanges[xi].n++;
+    return true;
   };
 
-  for (const rel of files) {
-    const abs = path.join(PROJECTS, rel);
-    const st = safeStat(abs);
-    if (!st) continue;
-    state[rel] = { size: st.size, mtimeMs: st.mtimeMs };
-    bytesRead += st.size;
+  // Carries one session over from the old index. With `reopen` the title
+  // document, and the exchange made only to hold it, stay behind: a build puts
+  // them after everything else the file says, and the file is about to say more.
+  const carry = (w, reopen) => {
+    const src = old.src[w.i];
+    const si = out.sessions.length;
+    const s = { ...old.sessions[w.i] };
+    out.sessions.push(s);
+    let nd = src.nd, nx = src.nx, titleAt = -1;
+    if (reopen && src.titleDoc) { nd--; titleAt = old.dx[w.d0 + nd]; }
+    if (reopen && src.titleX) nx--;
+    const x0 = out.exchanges.length;
+    for (let k = 0; k < nx; k++) {
+      const x = old.exchanges[w.x0 + k];
+      out.exchanges.push({ si, t: x.t, ts: x.ts, n: w.x0 + k === titleAt ? x.n - 1 : x.n });
+    }
+    for (let k = 0; k < nd; k++) {
+      const d = w.d0 + k;
+      const off = old.offsets[2 * d], len = old.offsets[2 * d + 1];
+      if (pend && pend.from + pend.len === off) pend.len += len;
+      else { flush(); pend = { from: off, len }; }
+      remap[d] = out.dl.length;
+      out.offsets.push(wpos, len);
+      wpos += len;
+      out.dl.push(old.dl[d]);
+      out.dx.push(x0 + old.dx[d] - w.x0);
+      out.dfld.push(old.dfld[d]);
+    }
+    return s;
+  };
 
-    const project = path.dirname(rel);
-    const sid = path.basename(rel, '.jsonl');
-    const si = sessions.length;
-    sessionIdx.set(sid, si);
-    sessions.push({ id: sid, title: null, project, cwd: null, branch: null, first: null, last: null, n: 0 });
+  let bytesRead = 0, bytesParsed = 0;
+  try {
+    for (const rel of files) {
+      const abs = path.join(PROJECTS, rel);
+      const st = safeStat(abs);
+      if (!st) continue;
+      bytesRead += st.size;
+      const w = where.get(rel);
+      const prev = w ? old.src[w.i] : null;
+      if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
+        carry(w, false);
+        out.src.push(prev);
+        continue;
+      }
 
-    // Every exchange this file pushes carries this file's si, and exchanges is
-    // append-only, so the file's own slice is exactly [x0, exchanges.length).
-    // That turns "which exchanges belong to this session" from a scan of the
-    // whole array per file into two integers.
-    const x0 = exchanges.length;
-    let xi = -1;
-    let sawPrompt = false;
+      let grows = false;
+      if (prev && st.size >= prev.done) {
+        const p = printOf(abs, prev.done);
+        grows = p !== null && p === prev.print;
+      }
+      const si = out.sessions.length;
+      const x0 = out.exchanges.length, d0 = out.dl.length;
+      let s, xi = -1, sawPrompt = false, from = 0;
+      if (grows) {
+        s = carry(w, true);
+        xi = prev.xi === -1 ? -1 : x0 + prev.xi;
+        sawPrompt = prev.sawPrompt;
+        from = prev.done;
+      } else {
+        s = { id: path.basename(rel, '.jsonl'), title: null, project: path.dirname(rel),
+              cwd: null, branch: null, first: null, last: null, n: 0 };
+        out.sessions.push(s);
+      }
 
-    const rl = readline.createInterface({
-      input: fs.createReadStream(abs, { encoding: 'utf8' }),
-      crlfDelay: Infinity,
-    });
+      const done = readLines(abs, from, st.size, (line) => {
+        let e;
+        try { e = JSON.parse(line); } catch { return; }
+        if (!e || typeof e !== 'object') return;
 
-    for await (const line of rl) {
-      if (!line) continue;
-      let e;
-      try { e = JSON.parse(line); } catch { continue; }
+        // Session titles: /rename wins over the model-written one.
+        if (e.type === 'custom-title' && e.customTitle) s.title = e.customTitle;
+        else if (e.type === 'ai-title' && e.aiTitle && !s.title) s.title = e.aiTitle;
+        if (e.type !== 'user' && e.type !== 'assistant') return;
 
-      // Session titles: /rename wins over the model-written one.
-      if (e.type === 'custom-title' && e.customTitle) sessions[si].title = e.customTitle;
-      else if (e.type === 'ai-title' && e.aiTitle && !sessions[si].title) sessions[si].title = e.aiTitle;
-      if (e.type !== 'user' && e.type !== 'assistant') continue;
+        if (e.cwd && !s.cwd) s.cwd = e.cwd;
+        if (e.gitBranch && !s.branch) s.branch = e.gitBranch;
+        if (e.timestamp) { if (!s.first) s.first = e.timestamp; s.last = e.timestamp; }
 
-      const s = sessions[si];
-      if (e.cwd && !s.cwd) s.cwd = e.cwd;
-      if (e.gitBranch && !s.branch) s.branch = e.gitBranch;
-      if (e.timestamp) { if (!s.first) s.first = e.timestamp; s.last = e.timestamp; }
-
-      for (const { field, text } of fieldsOf(e)) {
-        if (!text) continue;
-        // A user prompt opens a new exchange; the tool calls and answers that
-        // follow hang off it, which is how people remember conversations.
-        if (field === 'prompt') {
-          if (sawPrompt || xi === -1) {
-            exchanges.push({ si, t: text.replace(/\s+/g, ' ').trim().slice(0, 220), ts: e.timestamp || null, n: 0 });
-            xi = exchanges.length - 1;
+        for (const { field, text } of fieldsOf(e)) {
+          if (!text) continue;
+          // A user prompt opens a new exchange; the tool calls and answers that
+          // follow hang off it, which is how people remember conversations.
+          if (field === 'prompt') {
+            if (sawPrompt || xi === -1) {
+              out.exchanges.push({ si, t: text.replace(/\s+/g, ' ').trim().slice(0, 220), ts: e.timestamp || null, n: 0 });
+              xi = out.exchanges.length - 1;
+            }
+            sawPrompt = true;
+          } else if (xi === -1) {
+            out.exchanges.push({ si, t: '(session start)', ts: e.timestamp || null, n: 0 });
+            xi = out.exchanges.length - 1;
+            sawPrompt = false;
           }
-          sawPrompt = true;
-        } else if (xi === -1) {
-          exchanges.push({ si, t: '(session start)', ts: e.timestamp || null, n: 0 });
-          xi = exchanges.length - 1;
-          sawPrompt = false;
+          for (const chunk of chunks(text)) pushDoc(xi, field, chunk, e.timestamp || null, e.isSidechain);
         }
-        for (const chunk of chunks(text)) pushDoc(xi, field, chunk, e.timestamp || null, e.isSidechain);
-      }
-    }
+      });
+      bytesParsed += st.size - from;
 
-    // Index the title against the session's first exchange so a search for the
-    // topic finds the session even when the wording only exists in the title.
-    if (sessions[si].title) {
-      let xt = exchanges.length > x0 ? x0 : -1;
-      if (xt === -1) {
-        exchanges.push({ si, t: sessions[si].title, ts: sessions[si].first, n: 0 });
-        xt = exchanges.length - 1;
+      // Index the title against the session's first exchange so a search for the
+      // topic finds the session even when the wording only exists in the title.
+      let titleDoc = false, titleX = false;
+      if (s.title) {
+        let xt = out.exchanges.length > x0 ? x0 : -1;
+        if (xt === -1) {
+          out.exchanges.push({ si, t: s.title, ts: s.first, n: 0 });
+          xt = out.exchanges.length - 1;
+          titleX = true;
+        }
+        titleDoc = pushDoc(xt, 'title', s.title, s.first, false);
       }
-      pushDoc(xt, 'title', sessions[si].title, sessions[si].first, false);
+      s.n = out.exchanges.length - x0;
+      out.src.push({ rel, size: st.size, mtimeMs: st.mtimeMs, done, print: printOf(abs, done),
+                     xi: xi === -1 ? -1 : xi - x0, sawPrompt, nd: out.dl.length - d0, nx: s.n,
+                     titleDoc, titleX });
     }
-    sessions[si].n = exchanges.length - x0;
+    flush();
+  } finally {
+    fs.closeSync(docsFd);
+    if (oldFd !== null) fs.closeSync(oldFd);
   }
-  fs.closeSync(docsFd);
-  const docsBytes = fs.statSync(tmp.docs).size;
 
-  const N = docId;
-  const avgdl = N ? dl.reduce((a, b) => a + b, 0) / N : 0;
+  let postings = fresh;
+  if (old) {
+    postings = new Map();
+    for (const t in old.postings) {
+      const merged = mergePostings(old.postings[t], remap, fresh.get(t));
+      old.postings[t] = null;   // the old list is garbage now; let it go before the next one
+      if (merged.length) postings.set(t, merged);
+    }
+    for (const [t, arr] of fresh) if (!Object.hasOwn(old.postings, t)) postings.set(t, arr);
+  }
+
+  const N = out.dl.length;
+  const avgdl = N ? out.dl.reduce((a, b) => a + b, 0) / N : 0;
+  // Words too common to rank by stay in the index and are skipped at query
+  // time (see scoreDocs): the cut depends on N, and a list thrown away here
+  // could not come back when an update moves it.
   const maxDf = Math.max(4, Math.floor(N * MAX_DF_RATIO));
   const post = {};
-  let dropped = 0;
+  let common = 0;
   for (const [t, arr] of postings) {
-    if (arr.length / 2 > maxDf) { dropped++; continue; }
+    if (arr.length / 2 > maxDf) common++;
     post[t] = arr;
   }
 
-  const index = { v: IDXV, N, avgdl, dl, offsets, dx, dfld, exchanges, sessions,
-                  postings: post, built: new Date().toISOString(), bytesRead, files: files.length,
-                  docsBytes };
-  fs.writeFileSync(tmp.index, zlib.gzipSync(Buffer.from(JSON.stringify(index)), { level: 6 }));
-  // Documents first, then the index that points into them, then the state that
-  // says both are current. A crash between any two steps leaves something the
-  // next run either reads whole or rebuilds; state last is what makes the
-  // "up to date" answer trustworthy.
+  const index = { v: IDXV, N, avgdl, dl: out.dl, offsets: out.offsets, dx: out.dx, dfld: out.dfld,
+                  exchanges: out.exchanges, sessions: out.sessions, src: out.src, postings: post,
+                  built: new Date().toISOString(), bytesRead, files: out.src.length, docsBytes: written };
+  await writeIndex(tmp.index, index);
+  // Documents first, then the index that points into them. The resume state
+  // lives inside the index, so the rename that publishes the index is the one
+  // that makes its "already read up to here" true; a crash before it leaves the
+  // previous index and its documents to work from.
   fs.renameSync(tmp.docs, DOCS);
   fs.renameSync(tmp.index, INDEX);
-  fs.writeFileSync(STATE, JSON.stringify(state));
+  try { fs.unlinkSync(STATE); } catch { /* only 0.19 and older wrote it */ }
   _index = index;
 
   if (!quiet) {
+    const part = old ? `, ${(bytesParsed / 1048576).toFixed(1)} MB of it read` : '';
     console.error(
-      `ccfind: indexed ${files.length} sessions, ` +
-      `${(bytesRead / 1048576).toFixed(1)} MB of transcripts, in ${Date.now() - t0} ms` +
-      (dropped ? ` (${dropped} words too common to be useful)` : '')
+      `ccfind: indexed ${out.src.length} sessions, ` +
+      `${(bytesRead / 1048576).toFixed(1)} MB of transcripts${part}, in ${Date.now() - t0} ms` +
+      (common ? ` (${common} words too common to be useful)` : '')
     );
   }
   return index;
@@ -507,6 +746,10 @@ function requireIndex() {
 
 function scoreDocs(idx, query) {
   const { weights, full } = queryTerms(query);
+  // A word in more than MAX_DF_RATIO of all chunks says nothing about any one
+  // of them. The index keeps such lists, because the ratio moves as the corpus
+  // grows, so the cut is made here.
+  const maxDf = Math.max(4, Math.floor(idx.N * MAX_DF_RATIO));
   const scores = new Map();
   const hitFull = new Map(); // doc -> Set(full term) : coverage counts only what was typed
   const idfOf = new Map();
@@ -514,6 +757,7 @@ function scoreDocs(idx, query) {
     const arr = idx.postings[t];
     if (!arr) continue;
     const df = arr.length / 2;
+    if (df > maxDf) continue;
     const idf = Math.log(1 + (idx.N - df + 0.5) / (df + 0.5));
     const isFull = qw === 1.0;
     if (isFull) idfOf.set(t, idf);
@@ -713,9 +957,6 @@ function snippet(text, terms, width = 260) {
 
 // ---------------------------------------------------------------- cli
 
-function readJSON(p, dflt) {
-  try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return dflt; }
-}
 function safeReaddir(p) { try { return fs.readdirSync(p); } catch { return []; } }
 function safeStat(p) { try { return fs.statSync(p); } catch { return null; } }
 function readText(p) { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } }
@@ -1037,7 +1278,9 @@ if (cmd === 'index') {
   console.log(JSON.stringify({
     built: idx.built, transcripts: idx.files, sessions: idx.sessions.length,
     exchanges: idx.exchanges.length, chunks: idx.N,
-    terms: Object.keys(idx.postings).length, avgdl: +idx.avgdl.toFixed(1),
+    terms: Object.values(idx.postings)
+      .filter((a) => a.length / 2 <= Math.max(4, Math.floor(idx.N * MAX_DF_RATIO))).length,
+    avgdl: +idx.avgdl.toFixed(1),
     mbRead: +(idx.bytesRead / 1048576).toFixed(1),
     indexMb: +((safeStat(INDEX)?.size ?? 0) / 1048576).toFixed(2),
     docsMb: +((safeStat(DOCS)?.size ?? 0) / 1048576).toFixed(2),

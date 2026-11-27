@@ -46,14 +46,15 @@ that ccfind needs Node 18+ on `PATH` and that Claude Code's native installer
 does not provide it. Do not fall back to reading transcripts by hand.
 
 `index` is idempotent: it prints `index up to date` and exits when nothing
-changed. It is not free. Any change rebuilds the whole corpus at roughly
-13 MB/s - a second or two for a small history, about 19 s for 250 MB - and inside
-a live session the current transcript is always growing, so that skip rarely
-fires and each search pays the rebuild once. Run it before searching anyway, so a
-conversation from ten minutes ago is findable; on a large history the call takes
-tens of seconds, so say the indexing step is running rather than leaving the user
-with a tool call that looks stuck. Then read the JSON from `search` and answer
-from it.
+changed. When something did, it reads only what each transcript gained since the
+last run and merges that in. Inside a live session the current transcript is
+always growing, so that is the usual case, and it costs about what loading the
+index does: around a second on a 1.5 GB history. The first build, and
+`index --full`, read everything - about 8 s for that history. Run it before
+searching anyway, so a conversation from ten minutes ago is findable; when a
+first build takes a while, say the indexing step is running rather than leaving
+the user with a tool call that looks stuck. Then read the JSON from `search` and
+answer from it.
 
 ## Cost
 

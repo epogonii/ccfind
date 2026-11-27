@@ -3,6 +3,38 @@
 Versions up to 0.16.3 are dated 2026-08-25: the project went from first commit
 to the plugin directory in one sitting, and this log keeps the real steps.
 
+## Unreleased
+
+- `index` no longer rebuilds everything when one transcript changes. Inside a
+  live session that was every search: the current transcript always grows, so
+  the whole history was read again each time, 11.3 s on a 1.5 GB history.
+  Transcripts only ever grow, so the index now keeps, per file, how far it has
+  read, the parser's state at that point and a hash of the kilobyte before it.
+  An update reads only the new bytes and merges them in: 1.2 s on the same
+  history after the live session grew. A transcript that shrank or whose
+  earlier bytes changed is read again whole, and a deleted one takes its
+  documents with it. Whichever way it gets there, an update writes the index a
+  full rebuild of the same files would. The tests compare the two whole after
+  growth on and off a line boundary, a title set or changed later, a deletion,
+  a rewrite, a shrink and two updates at once.
+
+- A full build got faster and lighter as well: 7.6 s instead of 11.3 s, and a
+  peak of about 500 MB instead of 720 MB, on that history. The index is now
+  gzipped at level 1, since level 6 spent 2.4 s of every build to save 2 MB,
+  and it is written a megabyte at a time instead of as one string.
+
+- Transcripts are split on newline bytes instead of by readline, which also
+  breaks lines at U+2028 and U+2029. JSON leaves those characters unescaped, so
+  an entry that quoted one was cut in two, neither half parsed, and the entry
+  was never indexed. On the history above that lost three entries of one
+  session.
+
+- Words in more than 40% of chunks are skipped when ranking rather than dropped
+  from the index, since an update cannot bring back a list a build threw away.
+  Sessions are indexed in sorted path order, so hits with exactly equal scores
+  can list in a different order than before. The index format changed, so the
+  first `index` after the update is a full build.
+
 ## 0.19.0
 
 - The answer looked different on every model, because every model wrote its own

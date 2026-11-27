@@ -240,13 +240,16 @@ memory, so that figure is really the cost of reading the index back, and it grow
 with the corpus: on a 250 MB history of 93 transcripts, whose index is 9.3 MB
 gzipped, the same cold search takes about 1.2 s.
 
-**Indexing** is the slow half, because any change rebuilds everything. That
-250 MB history rebuilds in about 19 s - roughly 13 MB/s, which is the number to
-plan against rather than any one total. A corpus with nothing changed is detected
-and skipped, but the skip still starts a process, stats every transcript and reads
-the index back, so it costs about as much as a search: 1.3 s on that history, not
-nothing. Inside a live session your current transcript is always growing, so a
-search from within Claude Code normally pays the whole rebuild.
+**Indexing** reads each transcript once. A full build of a 1.5 GB history of
+252 transcripts takes about 8 s, with a peak of about 500 MB of memory. After
+that, an update reads only what each transcript gained since the last run and
+merges it into the index. Inside a live session that is the normal case - the
+current transcript grows by a few kilobytes between searches - and on that
+history it takes about 1.2 s and 560 MB, nearly all of it reading the index back
+and writing it out. A corpus with nothing changed is detected and skipped, but
+the skip still starts a process, stats every transcript and reads the index
+back: about 0.45 s there. An update leaves the index exactly as a full rebuild of
+the same files would, and the tests compare the two whole.
 
 </details>
 
@@ -373,12 +376,13 @@ Delete the directory to reset. Nothing else is written, anywhere.
 
 ## Limits
 
-- Any change to any transcript triggers a full rebuild, at roughly 13 MB/s: a
-  second or two for a small history, about 19 s for 250 MB. True incremental merge
-  lands once the on-disk format settles.
+- An update trusts that transcripts only grow, which is how Claude Code writes
+  them. A transcript that shrank or was replaced is noticed and read again whole;
+  one edited in place more than a kilobyte before the point the last run read up
+  to is not, until `index --full`.
 - BM25 is lexical. A query sharing no words with the conversation will not match
   it - there are no embeddings and no API calls.
-- Terms appearing in more than 40% of chunks are dropped from the index.
+- Terms appearing in more than 40% of chunks are ignored when ranking.
 - Snippets are verbatim transcript text, so whatever you pasted into a session - a
   password, a token, an internal hostname - can come back in a result. Nothing
   leaves the machine, but the output is as sensitive as the history it searches.
