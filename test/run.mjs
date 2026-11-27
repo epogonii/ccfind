@@ -12,7 +12,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -519,7 +518,7 @@ eq('the new turn is searchable', list(json(['search', 'flimberwock'])), MID);
 // -------------------------------------------------------------- the store
 
 const STORE = path.join(CONFIG, 'ccfind');
-const INDEX = path.join(STORE, 'index.json.gz');
+const INDEX = path.join(STORE, 'index.bin');
 const DOCS = path.join(STORE, 'docs.jsonl');
 const LOCKF = path.join(STORE, 'index.lock');
 const leftovers = () => fs.readdirSync(STORE).filter((f) => f.endsWith('.tmp') || f === 'index.lock');
@@ -561,6 +560,34 @@ r = run(['index']);
 eq('index rebuilds a corrupt index', r.status, 0);
 ok('and does not call it up to date', /indexed 6 sessions/.test(r.err), r.err);
 eq('stats works again', run(['stats']).status, 0);
+
+// The binary index has no checksum to fail, so damage has to be caught by
+// its structure: a file cut short, a tail zeroed in place, a wrong magic.
+const whole = fs.readFileSync(INDEX);
+const damaged = {
+  'cut inside an array': whole.subarray(0, Math.floor(whole.length * 0.7)),
+  'a zeroed tail of the same size': Buffer.concat([whole.subarray(0, whole.length - 64), Buffer.alloc(64)]),
+  'a wrong magic': Buffer.concat([Buffer.from('xxxx'), whole.subarray(4)]),
+  'a damaged trailer': Buffer.concat([whole.subarray(0, whole.length - 16), Buffer.from('xxxx'), whole.subarray(whole.length - 12)]),
+  'bytes after the trailer': Buffer.concat([whole, whole.subarray(whole.length - 16)]),
+  'zeroed postings with the trailer intact': (() => {
+    const b = Buffer.from(whole);
+    const hl = b.readUInt32LE(4);
+    const head = JSON.parse(b.toString('utf8', 8, 8 + hl));
+    const base = Math.ceil((8 + hl) / 8) * 8;
+    const [p, n] = head.sections.ids;
+    b.fill(0, base + p, base + p + n * 4);
+    return b;
+  })(),
+};
+for (const [what, bytes] of Object.entries(damaged)) {
+  fs.writeFileSync(INDEX, bytes);
+  r = run(['stats']);
+  ok(`an index with ${what} is unreadable, not wrong`, r.status === 1 && /index is unreadable/.test(r.err), r.err || r.out);
+  r = run(['index']);
+  ok(`and index rebuilds it`, r.status === 0 && /indexed \d+ sessions/.test(r.err), r.err);
+}
+eq('search works after the damage is rebuilt', run(['stats']).status, 0);
 
 // The documents file the offsets point into is checked against the size
 // recorded at build time, so a truncated one is rebuilt rather than served.
@@ -609,12 +636,14 @@ eq('and stats reads it', run(['stats']).status, 0);
 // rebuild from nothing, compare the two whole. The sessions here are their own
 // and are gone again at the end, so the sections after this one see the corpus
 // they always did.
+// The index file whole, but for the time it was built.
 function snapshot() {
-  const idx = JSON.parse(zlib.gunzipSync(fs.readFileSync(INDEX)));
-  delete idx.built;
-  const post = idx.postings;
-  idx.postings = Object.keys(post).sort().map((k) => [k, post[k]]);
-  return `${JSON.stringify(idx)}\n${fs.readFileSync(DOCS, 'utf8')}`;
+  const raw = fs.readFileSync(INDEX);
+  const hl = raw.readUInt32LE(4);
+  const head = JSON.parse(raw.toString('utf8', 8, 8 + hl));
+  delete head.built;
+  const body = raw.subarray(Math.ceil((8 + hl) / 8) * 8).toString('base64');
+  return `${JSON.stringify(head)}\n${body}\n${fs.readFileSync(DOCS, 'utf8')}`;
 }
 function firstDifference(a, b) {
   let i = 0;

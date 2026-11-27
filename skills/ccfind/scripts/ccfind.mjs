@@ -7,10 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
-import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 const HOME = os.homedir();
@@ -24,7 +21,8 @@ const CONFIG = process.env.CCFIND_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR
 const PROJECTS = path.join(CONFIG, 'projects');
 const STORE = path.join(CONFIG, 'ccfind');
 const DOCS = path.join(STORE, 'docs.jsonl');
-const INDEX = path.join(STORE, 'index.json.gz');
+const INDEX = path.join(STORE, 'index.bin');
+const OLD_INDEX = path.join(STORE, 'index.json.gz');   // 0.20 and older
 const STATE = path.join(STORE, 'state.json');
 // Held for the length of one rebuild. SKILL.md has every session run `index`
 // before it searches, so two sessions starting together is the ordinary case,
@@ -35,7 +33,7 @@ const LOCK = path.join(STORE, 'index.lock');
 // scrollback from a grep that happened to print the word.
 const FIELD_WEIGHT = { title: 3.5, prompt: 3.0, answer: 1.5, thinking: 0.7, tool: 1.0, output: 0.5, summary: 0.4 };
 const FIELDS = ['title', 'prompt', 'answer', 'thinking', 'tool', 'output', 'summary'];
-const IDXV = 6;
+const IDXV = 7;
 const CHUNK = 1000;           // chars per indexed chunk
 const MAX_TOOL_INPUT = 2000;  // truncate tool args
 const MAX_TOOL_OUTPUT = 16000;// truncate tool results
@@ -424,7 +422,7 @@ function readLines(abs, start, end, onLine) {
 // The index as it is on disk, past the in-process cache. A builder that waited
 // for the lock has to work from what the last builder wrote.
 function loadIndex() {
-  try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(INDEX))); } catch { return null; }
+  try { return parseIndex(fs.readFileSync(INDEX)); } catch { return null; }
 }
 
 // An index an update can start from: this layout, with the document file it
@@ -523,68 +521,131 @@ async function buildIndex({ full = false, quiet = false } = {}) {
   }
 }
 
-// Gzipped JSON, written a megabyte at a time. Built as one string, the text,
-// its UTF-8 copy and the compressor's output were the peak of every build on a
-// large history. Level 1, because level 6 spent 2.4 s of each update on a
-// 1.5 GB history to save 2 MB.
-async function writeIndex(file, index) {
-  const gz = zlib.createGzip({ level: 1 });
-  const done = pipeline(gz, fs.createWriteStream(file));
-  done.catch(() => {});   // awaited below; a failure before that is not unhandled
-  let parts = [], size = 0;
-  const put = async (s) => {
-    parts.push(s);
-    size += s.length;
-    if (size < 1 << 20) return;
-    if (gz.destroyed) await done;
-    const more = gz.write(parts.join(''));
-    parts = []; size = 0;
-    // A full disk fails the pipeline while this waits; `done` carries that out.
-    if (!more) await Promise.race([once(gz, 'drain'), done]);
-  };
-  let sep = '{';
-  for (const k of Object.keys(index)) {
-    if (k !== 'postings') { await put(`${sep}${JSON.stringify(k)}:${JSON.stringify(index[k])}`); sep = ','; continue; }
-    await put(`${sep}"postings":`);
-    sep = ',';
-    let inner = '{';
-    for (const t of Object.keys(index.postings)) {
-      await put(`${inner}${JSON.stringify(t)}:${JSON.stringify(index.postings[t])}`);
-      inner = ',';
-    }
-    await put(inner === '{' ? '{}' : '}');
-  }
-  await put(sep === '{' ? '{}' : '}');
-  gz.end(parts.join(''));
-  await done;
+// ---------------------------------------------------------------- index file
+
+// One binary file: "ccfi", the header's length and a JSON header (sessions,
+// exchanges, resume state, where each array sits), the arrays at 8-byte
+// offsets, then "ccfi-end" and the file's own length. Read back, the arrays are
+// views on the file's bytes, so loading is one read and a JSON parse of a few
+// hundred kilobytes, where gzipped JSON took 0.3 s and 380 MB. Postings hold
+// counts; the field weight comes from the chunk at query time, the same product
+// the JSON format stored, so every score is the same double.
+const MAGIC = 'ccfi';
+const MAGIC_END = 'ccfi-end';
+const ARRAYS = { Float64Array, Uint32Array, Uint16Array, Uint8Array };
+const FIELD_W = Float64Array.from(FIELDS, (f) => FIELD_WEIGHT[f] ?? 1.0);
+const align8 = (n) => Math.ceil(n / 8) * 8;
+// One order for terms everywhere: a build sorts by it, an update merges by it,
+// a lookup searches by it.
+const byTerm = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function writeAll(fd, bytes, pos) {
+  for (let off = 0; off < bytes.length;) off += fs.writeSync(fd, bytes, off, bytes.length - off, pos + off);
 }
 
-// Old postings renumbered through `remap`, documents that left dropped, and the
-// new ones merged in by id. Both lists ascend, so the result is the list a full
-// build writes. With nothing to merge, the array is rewritten in place.
-function mergePostings(arr, remap, add) {
-  if (!add) {
-    let w = 0;
-    for (let i = 0; i < arr.length; i += 2) {
-      const id = remap[arr[i]];
-      if (!(id >= 0)) continue;
-      arr[w] = id;
-      arr[w + 1] = arr[i + 1];
-      w += 2;
+function writeIndexFile(file, meta, arrays) {
+  const sections = {};
+  let pos = 0;
+  for (const [k, a] of Object.entries(arrays)) {
+    pos = align8(pos);
+    sections[k] = [pos, a.length, a.constructor.name];
+    pos += a.byteLength;
+  }
+  const head = Buffer.from(JSON.stringify({ ...meta, sections }));
+  const base = align8(8 + head.length);
+  const size = base + align8(pos) + 16;
+  const pre = Buffer.alloc(base);
+  pre.write(MAGIC, 0, 'latin1');
+  pre.writeUInt32LE(head.length, 4);
+  head.copy(pre, 8);
+  const tail = Buffer.alloc(16);
+  tail.write(MAGIC_END, 0, 'latin1');
+  tail.writeUInt32LE(size % 2 ** 32, 8);
+  tail.writeUInt32LE(Math.floor(size / 2 ** 32), 12);
+  const fd = fs.openSync(file, 'w');
+  try {
+    writeAll(fd, pre, 0);
+    for (const [k, a] of Object.entries(arrays)) {
+      writeAll(fd, new Uint8Array(a.buffer, a.byteOffset, a.byteLength), base + sections[k][0]);
     }
-    arr.length = w;
-    return arr;
+    writeAll(fd, tail, size - 16);
+  } finally { fs.closeSync(fd); }
+}
+
+// The index in a file's bytes. Anything off - magic, trailer, a length, an
+// array reaching past the end, postings out of order, a zero count - makes it
+// unreadable, as gzip's checksum used to, instead of a source of wrong hits.
+// An index of another layout comes back as just its version.
+function parseIndex(raw) {
+  const bad = () => { throw new Error('the index is unreadable - run: ccfind.mjs index'); };
+  // Views need 8-aligned memory, and a small file can come back inside Node's
+  // shared buffer pool at any offset.
+  let buf = raw;
+  if (buf.byteOffset % 8) { buf = Buffer.from(new ArrayBuffer(raw.length)); raw.copy(buf); }
+  const n = buf.length;
+  if (n < 24 || buf.toString('latin1', 0, 4) !== MAGIC) bad();
+  if (buf.toString('latin1', n - 16, n - 8) !== MAGIC_END) bad();
+  if (buf.readUInt32LE(n - 8) + buf.readUInt32LE(n - 4) * 2 ** 32 !== n) bad();
+  const hl = buf.readUInt32LE(4);
+  if (8 + hl > n - 16) bad();
+  let idx = null;
+  try { idx = JSON.parse(buf.toString('utf8', 8, 8 + hl)); } catch { bad(); }
+  if (!idx || typeof idx !== 'object') bad();
+  if (idx.v !== IDXV) return { v: idx.v };
+  const base = align8(8 + hl);
+  for (const [k, sec] of Object.entries(idx.sections || {})) {
+    const [p, len, type] = Array.isArray(sec) ? sec : [];
+    const T = ARRAYS[type];
+    if (!T || !Number.isInteger(p) || !Number.isInteger(len) || p < 0 || len < 0 || p % 8) bad();
+    if (base + p + len * T.BYTES_PER_ELEMENT > n - 16) bad();
+    idx[k] = new T(buf.buffer, buf.byteOffset + base + p, len);
   }
-  const out = [];
-  let j = 0;
-  for (let i = 0; i < arr.length; i += 2) {
-    const id = remap[arr[i]];
-    if (!(id >= 0)) continue;
-    while (j < add.length && add[j] < id) { out.push(add[j], add[j + 1]); j += 2; }
-    out.push(id, arr[i + 1]);
+  if (!(idx.tblob instanceof Uint8Array)) bad();
+  idx.tblob = Buffer.from(idx.tblob.buffer, idx.tblob.byteOffset, idx.tblob.length);
+  if (!sound(idx)) bad();
+  return idx;
+}
+
+function sound(idx) {
+  const { N, T, P } = idx;
+  if (![N, T, P, idx.docsBytes].every((x) => Number.isInteger(x) && x >= 0)) return false;
+  if (!Array.isArray(idx.sessions) || !Array.isArray(idx.exchanges) || !Array.isArray(idx.src)) return false;
+  if (idx.dl?.length !== N || idx.offsets?.length !== 2 * N || idx.dx?.length !== N || idx.dfld?.length !== N) return false;
+  if (idx.pstart?.length !== T + 1 || idx.toff?.length !== T + 1 || idx.ids?.length !== P || idx.cnt?.length !== P) return false;
+  if (idx.pstart[0] !== 0 || idx.pstart[T] !== P || idx.toff[0] !== 0 || idx.toff[T] !== idx.tblob.length) return false;
+  const nx = idx.exchanges.length;
+  for (let d = 0; d < N; d++) {
+    if (!(idx.dl[d] > 0) || idx.dx[d] >= nx || idx.dfld[d] >= FIELDS.length) return false;
+    if (!(idx.offsets[2 * d] + idx.offsets[2 * d + 1] <= idx.docsBytes)) return false;
   }
-  while (j < add.length) { out.push(add[j], add[j + 1]); j += 2; }
-  return out;
+  for (let i = 0; i < T; i++) {
+    const a = idx.pstart[i], b = idx.pstart[i + 1];
+    if (b <= a || idx.toff[i + 1] <= idx.toff[i]) return false;
+    let prev = -1;
+    for (let k = a; k < b; k++) {
+      const id = idx.ids[k];
+      if (id <= prev || id >= N || !idx.cnt[k]) return false;
+      prev = id;
+    }
+  }
+  return true;
+}
+
+const termAt = (idx, i) => idx.tblob.toString('utf8', idx.toff[i], idx.toff[i + 1]);
+
+// The first term not ordered before `t`.
+function lowerBound(idx, t) {
+  let lo = 0, hi = idx.T;
+  while (lo < hi) {
+    const m = (lo + hi) >>> 1;
+    if (byTerm(termAt(idx, m), t) < 0) lo = m + 1; else hi = m;
+  }
+  return lo;
+}
+
+function findTerm(idx, t) {
+  const i = lowerBound(idx, t);
+  return i < idx.T && termAt(idx, i) === t ? i : -1;
 }
 
 // One pass over the sorted transcripts. A file the old index holds as it is now
@@ -595,7 +656,7 @@ function mergePostings(arr, remap, add) {
 // for a builder that outlived its lock.
 async function update(files, old, tmp, t0, quiet) {
   const out = { sessions: [], src: [], exchanges: [], dx: [], dfld: [], dl: [], offsets: [] };
-  const fresh = new Map();   // term -> [new doc id, weighted tf, ...] for documents read in this pass
+  const fresh = new Map();   // term -> [new doc id, count, ...] for documents read in this pass
   const remap = old ? new Int32Array(old.N).fill(-1) : null;   // old doc id -> new
   const where = new Map();   // rel -> where the file's session sits in the old index
   if (old) {
@@ -631,7 +692,7 @@ async function update(files, old, tmp, t0, quiet) {
     for (const [t, n] of tf) {
       let arr = fresh.get(t);
       if (!arr) { arr = []; fresh.set(t, arr); }
-      arr.push(id, n * w);
+      arr.push(id, n);
     }
     const buf = Buffer.from(JSON.stringify({ t: text, ts, sc: sc ? 1 : 0 }) + '\n', 'utf8');
     flush();
@@ -768,51 +829,86 @@ async function update(files, old, tmp, t0, quiet) {
     if (oldFd !== null) fs.closeSync(oldFd);
   }
 
-  let postings = fresh;
-  if (old) {
-    postings = new Map();
-    for (const t in old.postings) {
-      const merged = mergePostings(old.postings[t], remap, fresh.get(t));
-      old.postings[t] = null;   // the old list is garbage now; let it go before the next one
-      if (merged.length) postings.set(t, merged);
-    }
-    for (const [t, arr] of fresh) if (!Object.hasOwn(old.postings, t)) postings.set(t, arr);
-  }
-
   const N = out.dl.length;
   const avgdl = N ? out.dl.reduce((a, b) => a + b, 0) / N : 0;
   // Words too common to rank by stay in the index and are skipped at query
   // time (see scoreDocs): the cut depends on N, and a list thrown away here
   // could not come back when an update moves it.
   const maxDf = Math.max(4, Math.floor(N * MAX_DF_RATIO));
-  // No prototype: on a plain object, assigning "__proto__" replaces the
-  // prototype instead of storing the term.
-  const post = Object.create(null);
-  let common = 0;
-  // The Cyrillic part of the vocabulary, for stem matching at query time:
-  // listing every key of a 200k-term index costs a search 75 ms, this list a
-  // few. Sorted, so an update and a rebuild store the same one.
-  const ru = [];
-  for (const [t, arr] of postings) {
-    if (arr.length / 2 > maxDf) common++;
-    post[t] = arr;
-    const c = t.charCodeAt(0);
-    if (c >= 0x430 && c <= 0x451 && RU_WORD.test(t)) ru.push(t);
-  }
-  ru.sort();
 
-  const index = { v: IDXV, N, avgdl, dl: out.dl, offsets: out.offsets, dx: out.dx, dfld: out.dfld,
-                  exchanges: out.exchanges, sessions: out.sessions, src: out.src, postings: post, ru,
-                  built: new Date().toISOString(), bytesRead, files: out.src.length, docsBytes: written };
-  await writeIndex(tmp.index, index);
+  // Old and new postings in one pass in term order. An old list is renumbered
+  // through `remap`, loses the chunks that left and takes the new ones in by
+  // id; both ascend, so each list comes out as a full build writes it.
+  const added = [...fresh.keys()].sort(byTerm);
+  let room = old ? old.P : 0;
+  for (const a of fresh.values()) room += a.length / 2;
+  const ids = new Uint32Array(room), cnt = new Uint32Array(room);
+  const terms = [], starts = [];
+  let k = 0, common = 0;
+  const emit = (t, a, b, add) => {
+    const s = k;
+    let x = 0;
+    for (let q = a; q < b; q++) {
+      const id = remap[old.ids[q]];
+      if (id < 0) continue;
+      if (add) while (x < add.length && add[x] < id) { ids[k] = add[x]; cnt[k++] = add[x + 1]; x += 2; }
+      ids[k] = id;
+      cnt[k++] = old.cnt[q];
+    }
+    if (add) while (x < add.length) { ids[k] = add[x]; cnt[k++] = add[x + 1]; x += 2; }
+    if (k === s) return;
+    terms.push(t);
+    starts.push(s);
+    if (k - s > maxDf) common++;
+  };
+  const oldT = old ? old.T : 0;
+  let i = 0, j = 0, ot = oldT ? termAt(old, 0) : null;
+  while (ot !== null || j < added.length) {
+    const nt = j < added.length ? added[j] : null;
+    const c = ot === null ? 1 : nt === null ? -1 : byTerm(ot, nt);
+    if (c <= 0) {
+      emit(ot, old.pstart[i], old.pstart[i + 1], c === 0 ? fresh.get(nt) : null);
+      i++;
+      ot = i < oldT ? termAt(old, i) : null;
+    }
+    if (c >= 0) {
+      if (c > 0) emit(nt, 0, 0, fresh.get(nt));
+      fresh.delete(nt);   // copied; let the array go before the next one
+      j++;
+    }
+  }
+
+  const T = terms.length, P = k;
+  const pstart = new Uint32Array(T + 1);
+  pstart.set(starts);
+  pstart[T] = P;
+  const toff = new Uint32Array(T + 1);
+  let bytes = 0;
+  for (let q = 0; q < T; q++) { toff[q] = bytes; bytes += Buffer.byteLength(terms[q]); }
+  toff[T] = bytes;
+  const tblob = Buffer.alloc(bytes);
+  for (let q = 0; q < T; q++) tblob.write(terms[q], toff[q], 'utf8');
+  let top = 0;
+  for (let q = 0; q < P; q++) if (cnt[q] > top) top = cnt[q];
+  // Counts fit 16 bits unless one chunk repeats one word 65,536 times.
+  const counts = top <= 0xffff ? Uint16Array.from(cnt.subarray(0, P)) : cnt.slice(0, P);
+
+  const meta = { v: IDXV, N, avgdl, T, P, exchanges: out.exchanges, sessions: out.sessions, src: out.src,
+                 built: new Date().toISOString(), bytesRead, files: out.src.length, docsBytes: written };
+  writeIndexFile(tmp.index, meta, {
+    dl: Float64Array.from(out.dl), offsets: Float64Array.from(out.offsets),
+    dx: Uint32Array.from(out.dx), dfld: Uint8Array.from(out.dfld),
+    pstart, toff, tblob: new Uint8Array(tblob.buffer, tblob.byteOffset, tblob.length),
+    ids: ids.subarray(0, P), cnt: counts,
+  });
   // Documents first, then the index that points into them. The resume state
   // lives inside the index, so the rename that publishes the index is the one
   // that makes its "already read up to here" true; a crash before it leaves the
   // previous index and its documents to work from.
   fs.renameSync(tmp.docs, DOCS);
   fs.renameSync(tmp.index, INDEX);
-  try { fs.unlinkSync(STATE); } catch { /* only 0.19 and older wrote it */ }
-  _index = index;
+  for (const p of [STATE, OLD_INDEX]) { try { fs.unlinkSync(p); } catch { /* only older versions wrote it */ } }
+  _index = null;
 
   if (!quiet) {
     const part = old ? `, ${(bytesParsed / 1048576).toFixed(1)} MB of it read` : '';
@@ -822,7 +918,7 @@ async function update(files, old, tmp, t0, quiet) {
       (common ? ` (${common} words too common to be useful)` : '')
     );
   }
-  return index;
+  return meta;
 }
 
 // ---------------------------------------------------------------- search
@@ -831,12 +927,10 @@ let _index = null;
 function readIndex() {
   if (_index) return _index;
   if (!fs.existsSync(INDEX)) return null;
-  try {
-    _index = JSON.parse(zlib.gunzipSync(fs.readFileSync(INDEX)));
-  } catch {
-    throw new Error('the index is unreadable - run: ccfind.mjs index');
-  }
-  return _index;
+  let idx = null;
+  try { idx = parseIndex(fs.readFileSync(INDEX)); } catch { /* said below */ }
+  if (!idx || idx.v !== IDXV) throw new Error('the index is unreadable - run: ccfind.mjs index');
+  return (_index = idx);
 }
 
 function readDoc(idx, id) {
@@ -874,17 +968,17 @@ function scoreDocs(idx, query) {
   const idfOf = new Map();
   const idfAll = new Map(); // every query term that scored, sub-tokens too
   for (const [t, qw] of weights) {
-    // Own keys only: a plain object answers "constructor" with Object's own.
-    const arr = Object.hasOwn(idx.postings, t) ? idx.postings[t] : null;
-    if (!arr) continue;
-    const df = arr.length / 2;
+    const ti = findTerm(idx, t);
+    if (ti < 0) continue;
+    const from = idx.pstart[ti], to = idx.pstart[ti + 1];
+    const df = to - from;
     if (df > maxDf) continue;
     const idf = Math.log(1 + (idx.N - df + 0.5) / (df + 0.5));
     idfAll.set(t, idf);
     const isFull = qw === 1.0;
     if (isFull) idfOf.set(t, idf);
-    for (let i = 0; i < arr.length; i += 2) {
-      const id = arr[i], tf = arr[i + 1];
+    for (let k = from; k < to; k++) {
+      const id = idx.ids[k], tf = idx.cnt[k] * FIELD_W[idx.dfld[id]];
       const norm = (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * (idx.dl[id] / idx.avgdl)));
       scores.set(id, (scores.get(id) || 0) + qw * idf * norm);
       if (isFull) {
@@ -933,13 +1027,18 @@ function scoreDocs(idx, query) {
 function stemPostings(idx, stems) {
   const out = new Map(stems.map((s) => [s, new Map()]));
   if (!stems.length) return out;
-  for (const t of idx.ru || []) {
+  // Words that start with а..ё sit together in term order.
+  for (let i = lowerBound(idx, 'а'), end = lowerBound(idx, '\u0452'); i < end; i++) {
+    const t = termAt(idx, i);
+    if (!RU_WORD.test(t)) continue;
     const plain = t.includes('ё') ? t.replace(/ё/g, 'е') : t;
     if (!stems.some((s) => plain.startsWith(s))) continue;
     const tfs = out.get(stem(t));
     if (!tfs) continue;
-    const arr = idx.postings[t];
-    for (let i = 0; i < arr.length; i += 2) tfs.set(arr[i], (tfs.get(arr[i]) || 0) + arr[i + 1]);
+    for (let k = idx.pstart[i]; k < idx.pstart[i + 1]; k++) {
+      const id = idx.ids[k];
+      tfs.set(id, (tfs.get(id) || 0) + idx.cnt[k] * FIELD_W[idx.dfld[id]]);
+    }
   }
   return out;
 }
@@ -1502,8 +1601,12 @@ if (cmd === 'index') {
   console.log(JSON.stringify({
     built: idx.built, transcripts: idx.files, sessions: idx.sessions.length,
     exchanges: idx.exchanges.length, chunks: idx.N,
-    terms: Object.values(idx.postings)
-      .filter((a) => a.length / 2 <= Math.max(4, Math.floor(idx.N * MAX_DF_RATIO))).length,
+    terms: (() => {
+      const maxDf = Math.max(4, Math.floor(idx.N * MAX_DF_RATIO));
+      let n = 0;
+      for (let i = 0; i < idx.T; i++) if (idx.pstart[i + 1] - idx.pstart[i] <= maxDf) n++;
+      return n;
+    })(),
     avgdl: +idx.avgdl.toFixed(1),
     mbRead: +(idx.bytesRead / 1048576).toFixed(1),
     indexMb: +((safeStat(INDEX)?.size ?? 0) / 1048576).toFixed(2),

@@ -234,22 +234,22 @@ no result carries a session id - the only ids in its payloads are `claude
 even when a hit is right. Both package names run the same code: the server
 reports itself as `claude-historian` 1.0.0 either way.
 
-**Latency.** ccfind's 133 ms is a cold `node` process: interpreter start plus
-loading the 3.9 MB index. The query itself takes 0-3 ms once the index is in
-memory, so that figure is really the cost of reading the index back, and it grows
-with the corpus: on a 250 MB history of 93 transcripts, whose index is 9.3 MB
-gzipped, the same cold search takes about 1.2 s.
+**Latency.** ccfind's 133 ms in the table is a cold `node` process with the
+gzipped JSON index of 0.19: interpreter start plus reading the index back, the
+query itself taking 0-3 ms. Reading back is what grew with the corpus. The index
+is a binary file now, its arrays used where they lie instead of parsed, and on a
+1.5 GB history of 248 transcripts a cold search takes about 0.12 s and 95 MB of
+memory, where the JSON index took 0.43 s and 430 MB.
 
 **Indexing** reads each transcript once. A full build of a 1.5 GB history of
-252 transcripts takes about 8 s, with a peak of about 500 MB of memory. After
+248 transcripts takes about 7 s, with a peak of about 500 MB of memory. After
 that, an update reads only what each transcript gained since the last run and
 merges it into the index. Inside a live session that is the normal case - the
 current transcript grows by a few kilobytes between searches - and on that
-history it takes about 1.2 s and 560 MB, nearly all of it reading the index back
-and writing it out. A corpus with nothing changed is detected and skipped, but
-the skip still starts a process, stats every transcript and reads the index
-back: about 0.45 s there. An update leaves the index exactly as a full rebuild of
-the same files would, and the tests compare the two whole.
+history it takes about 0.33 s and 190 MB. A corpus with nothing changed is
+detected and skipped in about 0.12 s. An update leaves the index exactly as a
+full rebuild of the same files would, and the tests compare the two byte for
+byte.
 
 </details>
 
@@ -367,10 +367,12 @@ macOS.
 ## Storage
 
 ```
-~/.claude/ccfind/index.json.gz   postings, lengths, offsets, session metadata,
+~/.claude/ccfind/index.bin       postings, lengths, offsets, session metadata,
                                  and how far each transcript has been read
 ~/.claude/ccfind/docs.jsonl      indexed chunks, for snippets
 ```
+
+For a 1.5 GB history `index.bin` is about 36 MB and `docs.jsonl` about 50 MB.
 
 Delete the directory to reset. Nothing else is written, anywhere.
 

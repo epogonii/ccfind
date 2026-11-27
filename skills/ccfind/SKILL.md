@@ -48,9 +48,9 @@ does not provide it. Do not fall back to reading transcripts by hand.
 `index` is idempotent: it prints `index up to date` and exits when nothing
 changed. When something did, it reads only what each transcript gained since the
 last run and merges that in. Inside a live session the current transcript is
-always growing, so that is the usual case, and it costs about what loading the
-index does: around a second on a 1.5 GB history. The first build, and
-`index --full`, read everything - about 8 s for that history. Run it before
+always growing, so that is the usual case: about a third of a second on a
+1.5 GB history. The first build, and `index --full`, read everything - about
+7 s for that history. Run it before
 searching anyway, so a conversation from ten minutes ago is findable; when a
 first build takes a while, say the indexing step is running rather than leaving
 the user with a tool call that looks stuck. Then read the JSON from `search` and

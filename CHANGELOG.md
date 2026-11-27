@@ -27,7 +27,7 @@ to the plugin directory in one sitting, and this log keeps the real steps.
   the whole history was read again each time, 11.3 s on a 1.5 GB history.
   Transcripts only ever grow, so the index now keeps, per file, how far it has
   read, the parser's state at that point and a hash of the kilobyte before it.
-  An update reads only the new bytes and merges them in: 1.2 s on the same
+  An update reads only the new bytes and merges them in: 0.33 s on the same
   history after the live session grew. A transcript that shrank or whose
   earlier bytes changed is read again whole, and a deleted one takes its
   documents with it. Whichever way it gets there, an update writes the index a
@@ -35,10 +35,18 @@ to the plugin directory in one sitting, and this log keeps the real steps.
   growth on and off a line boundary, a title set or changed later, a deletion,
   a rewrite, a shrink and two updates at once.
 
-- A full build got faster and lighter as well: 7.6 s instead of 11.3 s, and a
-  peak of about 500 MB instead of 720 MB, on that history. The index is now
-  gzipped at level 1, since level 6 spent 2.4 s of every build to save 2 MB,
-  and it is written a megabyte at a time instead of as one string.
+- The index is a binary file, `index.bin`, in place of gzipped JSON: a JSON
+  header for sessions and resume state, then the arrays, read back as views on
+  the file's bytes instead of parsed. On that history a cold search takes 0.12 s
+  and 95 MB where the JSON index took 0.43 s and 430 MB, and a full build about
+  7 s and 500 MB where 0.19 took 11.3 s and 720 MB. Postings store counts and
+  take the field weight from the chunk at query time, the product the JSON
+  index stored, so every score is the same double: 114 queries print byte for
+  byte what the JSON index printed. The file is 36 MB where the gzipped JSON was
+  18. A damaged file is caught by its structure - magic, trailer, lengths,
+  postings order - and reported unreadable, as gzip's checksum did before. The
+  first `index` after the update is a full build, and it removes
+  `index.json.gz` and `state.json`.
 
 - Transcripts are split on newline bytes instead of by readline, which also
   breaks lines at U+2028 and U+2029. JSON leaves those characters unescaped, so
