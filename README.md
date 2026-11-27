@@ -164,16 +164,13 @@ word of your query, so a raw ranking of "coredns replicas" is one answer and
 thirty sessions that once printed the word *replicas*. Hits scoring under 25% of
 the top one are dropped and reported as a count - `31 matched, 6 relevant, 25
 weak` - and `--all` brings them back for when a passing mention is what you
-want. Swept over the twelve benchmark queries on a corpus since grown to 94
-transcripts - where the ungated P@3 is 0.92, not the 0.89 the August table below
-measured on 78 - the 0.25 bar removes 169 of 173 irrelevant hits and costs 0.03
-of P@3; what it costs is always a session that
-mentions the identifier once, which grep-based ground truth counts as relevant
-and a reader does not. The top hit is never gated.
+want. Swept over the twelve queries of an earlier benchmark on a 94-transcript
+history, the 0.25 bar removes 169 of 173 irrelevant hits and costs 0.03 of P@3;
+what it costs is always a session that mentions the identifier once, which
+grep-based ground truth counts as relevant and a reader does not. The top hit is
+never gated.
 
 ## Measured
-
-### 0.20.0 on a 1.5 GB history (November 2026)
 
 Corpus: 250 transcripts, 1.48 GB, 75,903 chunks, 227,941 terms. Index 35 MB
 plus a 49 MB chunk store.
@@ -184,7 +181,8 @@ every message, tool call and tool output, untruncated, with the injected
 `<system-reminder>` blocks taken out: Claude Code injects the memory index into
 every session, so a plain `grep -F` over the files finds most of these
 identifiers in 141 of the 250 sessions. The session that ran the benchmark, and
-one that discussed it, are left out of both the engines and the ground truth.
+one that discussed it, are left out of both the engines and the ground truth,
+since an engine can score there by quoting its own earlier answers back.
 
 |  | P@1 | P@3 | MRR | cold search | identifier in results |
 | --- | :---: | :---: | :---: | :---: | :---: |
@@ -199,76 +197,20 @@ than three sessions, which caps it at 0.79. The one miss is
 `notify::allocation`: colons split it into two ordinary words, and the one
 session that names it falls below the top five.
 
-### Against claude-historian-mcp (August 2026)
-
-Corpus: 78 transcripts, 90 MB, 657 exchanges, 20,729 chunks, 78,766 terms.
-Index 3.9 MB gzipped plus a 13 MB chunk store. The transcripts are gone since -
-Claude Code prunes old sessions - so this table stays as it was measured.
-
-Twelve queries, each a natural-language phrasing containing one distinctive
-identifier. Ground truth is a literal `grep -F` for that identifier across the
-corpus, so relevance is checkable rather than asserted.
-
-|  | P@1 | P@3 | MRR | latency | identifier in results | resumable id |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **ccfind** | **0.92** | **0.89** | **0.96** | 133 ms | **12/12** | yes |
-| claude-historian-mcp 1.0.3 | 0.00 | 0.00 | 0.00 | 9 ms | 0/12 | no |
-
-`claude-historian-mcp` is the existing MCP server for this job, measured on the
-same corpus and the same queries, and given a result limit of 8 against ccfind's
-5 so the comparison is not tilted by list length.
-
 <details>
-<summary><b>Method, and everything that went wrong with it</b></summary>
-
-Three transcripts are excluded from both engines and from the ground truth: the
-session that ran the benchmark, and the two the benchmark itself produced (an
-end-to-end plugin test and an MCP probe). All three contain ccfind's own answers,
-so leaving them in lets an engine score by quoting the answer back. That is not
-hypothetical - it is what the first run of this benchmark did, and fixing it cost
-`claude-historian-mcp` a spurious 0.33 P@1.
+<summary><b>Method, latency and indexing</b></summary>
 
 **The table measures whether an engine answers the question asked.** It is not a
 claim of beating `grep -rl`, which scores 1.00 by construction - the ground truth
-*is* grep. What grep does not do is rank 78 transcripts, tell you which turn a
-match belongs to, or hand back a session to resume. It also reads 90 MB per query
-where ccfind reads a 3.9 MB index.
+*is* a substring search. What grep does not do is rank 250 transcripts, tell you
+which turn a match belongs to, or hand back a session to resume. It also reads
+1.48 GB per query where ccfind reads a 35 MB index.
 
-**The one miss is real.** One query - the identifier `image-gc-high` plus three
-ordinary words around it - has a single correct session; ccfind returns it at
-rank 2, with the exact `image-gc-high=75` snippet, behind a longer session that matched three common words but not the identifier.
-BM25's idf is logarithmic, so one rare identifier and two medium-rare words come
-out close, and a growing corpus tips it either way. Tuning constants until this
-one query passes would be fitting the benchmark, not fixing retrieval.
-
-**P@3 is capped by the corpus**: one query has a single correct session, so its
-P@3 cannot exceed 0.33. The ceiling across the twelve is 0.94 against a measured
-0.89. The gap is two queries that put an unrelated session at rank 3 - one pulls
-in an Ansible session that matched only the query's one common word, *reboot*.
-The score already says so: 6.43 against 22.61 for the correct top hit. Rank 3 is where a
-lexical engine spends its uncertainty.
-
-**On the incumbent.** `claude-historian-mcp` retrieves by recency, not by the
-query. Called without a limit it returns the same 93 lines every time - mean
-line-level overlap between different queries is 98.9%, the only reliably
-differing line being the one echoing your query back, under a constant "Found 130
-messages". Called with a limit of 8 it returns nothing at all for 6 of the 12
-queries, and for the rest returns recent assistant messages on unrelated topics:
-one query about coredns replicas came back with a draft-PR discussion, an Ansible
-`sshd_config` refactor, and an EF Core `DbContext` review, each scored 2. After
-removing results that are ccfind's own output quoted back, 7 of 12 return
-nothing. The distinctive identifier appears in its output 0 times out of 12, and
-no result carries a session id - the only ids in its payloads are `claude
---resume` lines inside quoted ccfind answers - so there is nothing to resume from
-even when a hit is right. Both package names run the same code: the server
-reports itself as `claude-historian` 1.0.0 either way.
-
-**Latency.** ccfind's 133 ms in the August table is a cold `node` process with the
-gzipped JSON index of 0.19: interpreter start plus reading the index back, the
-query itself taking 0-3 ms. Reading back is what grew with the corpus. The index
-is a binary file now, its arrays used where they lie instead of parsed, and on a
-1.5 GB history of 248 transcripts a cold search takes about 0.12 s and 95 MB of
-memory, where the JSON index took 0.43 s and 430 MB.
+**Latency.** A cold search is interpreter start plus reading the index back; the
+query itself takes a few milliseconds. With the gzipped JSON index of 0.19, the
+reading back grew with the history: 0.43 s and 430 MB of memory on this one. The
+index is a binary file now, its arrays used where they lie instead of parsed, and
+the same search takes about 0.15 s and 95 MB.
 
 **Indexing** reads each transcript once. A full build of a 1.5 GB history of
 248 transcripts takes about 7 s, with a peak of about 500 MB of memory. After
