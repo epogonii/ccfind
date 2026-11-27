@@ -16,7 +16,7 @@
   <img alt="dependencies" src="https://img.shields.io/badge/dependencies-0-brightgreen">
   <img alt="network" src="https://img.shields.io/badge/network-none-brightgreen">
   <img alt="runtime" src="https://img.shields.io/badge/node-%E2%89%A518-informational">
-  <img alt="P@1" src="https://img.shields.io/badge/P%401-0.92-success">
+  <img alt="P@1" src="https://img.shields.io/badge/P%401-0.94-success">
   <a href="https://github.com/epogonii/ccfind/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/epogonii/ccfind/actions/workflows/ci.yml/badge.svg"></a>
 </p>
 
@@ -165,7 +165,7 @@ thirty sessions that once printed the word *replicas*. Hits scoring under 25% of
 the top one are dropped and reported as a count - `31 matched, 6 relevant, 25
 weak` - and `--all` brings them back for when a passing mention is what you
 want. Swept over the twelve benchmark queries on a corpus since grown to 94
-transcripts - where the ungated P@3 is 0.92, not the 0.89 the table below
+transcripts - where the ungated P@3 is 0.92, not the 0.89 the August table below
 measured on 78 - the 0.25 bar removes 169 of 173 irrelevant hits and costs 0.03
 of P@3; what it costs is always a session that
 mentions the identifier once, which grep-based ground truth counts as relevant
@@ -173,8 +173,37 @@ and a reader does not. The top hit is never gated.
 
 ## Measured
 
+### 0.20.0 on a 1.5 GB history (November 2026)
+
+Corpus: 250 transcripts, 1.48 GB, 75,903 chunks, 227,941 terms. Index 35 MB
+plus a 49 MB chunk store.
+
+Sixteen queries, each a natural-language phrasing containing one distinctive
+identifier. Ground truth is a literal substring search for the identifier over
+every message, tool call and tool output, untruncated, with the injected
+`<system-reminder>` blocks taken out: Claude Code injects the memory index into
+every session, so a plain `grep -F` over the files finds most of these
+identifiers in 141 of the 250 sessions. The session that ran the benchmark, and
+one that discussed it, are left out of both the engines and the ground truth.
+
+|  | P@1 | P@3 | MRR | cold search | identifier in results |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **ccfind 0.20.0** | **0.94** | **0.65** | **0.94** | **161 ms** | **14/16** |
+| ccfind 0.19.0 | 0.94 | 0.65 | 0.94 | 467 ms | 14/16 |
+
+Same ranking, a third of the time. Inside a live session, where `index` runs
+before every search, the difference is larger: 0.19.0 rebuilt the whole index
+each time, 10.7 s on this history, and 0.20.0 reads only what each transcript
+gained, about 0.3 s. P@3 cannot reach 1 here: several identifiers live in fewer
+than three sessions, which caps it at 0.79. The one miss is
+`notify::allocation`: colons split it into two ordinary words, and the one
+session that names it falls below the top five.
+
+### Against claude-historian-mcp (August 2026)
+
 Corpus: 78 transcripts, 90 MB, 657 exchanges, 20,729 chunks, 78,766 terms.
-Index 3.9 MB gzipped plus a 13 MB chunk store.
+Index 3.9 MB gzipped plus a 13 MB chunk store. The transcripts are gone since -
+Claude Code prunes old sessions - so this table stays as it was measured.
 
 Twelve queries, each a natural-language phrasing containing one distinctive
 identifier. Ground truth is a literal `grep -F` for that identifier across the
@@ -234,7 +263,7 @@ no result carries a session id - the only ids in its payloads are `claude
 even when a hit is right. Both package names run the same code: the server
 reports itself as `claude-historian` 1.0.0 either way.
 
-**Latency.** ccfind's 133 ms in the table is a cold `node` process with the
+**Latency.** ccfind's 133 ms in the August table is a cold `node` process with the
 gzipped JSON index of 0.19: interpreter start plus reading the index back, the
 query itself taking 0-3 ms. Reading back is what grew with the corpus. The index
 is a binary file now, its arrays used where they lie instead of parsed, and on a
